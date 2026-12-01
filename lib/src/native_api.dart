@@ -63,6 +63,30 @@ class ViewStatus {
   String toString() => message.isEmpty ? phase.name : '${phase.name}: $message';
 }
 
+/// The camera as MapLibre last reported it, see [MaplibreNativeApi.getCamera].
+@immutable
+class MapCamera {
+  const MapCamera({
+    required this.latitude,
+    required this.longitude,
+    required this.zoom,
+    required this.bearing,
+    required this.pitch,
+  });
+
+  final double latitude;
+  final double longitude;
+  final double zoom;
+
+  /// Degrees clockwise from north that point up on the screen.
+  final double bearing;
+  final double pitch;
+
+  @override
+  String toString() =>
+      'MapCamera($latitude, $longitude, z$zoom, bearing $bearing, pitch $pitch)';
+}
+
 /// What the widget needs from the native library. A separate interface so
 /// tests run without the library.
 abstract class MaplibreNativeApi {
@@ -129,6 +153,10 @@ abstract class MaplibreNativeApi {
 
   /// Phase and last error, or null if the view does not exist.
   ViewStatus? status(int viewId);
+
+  /// The camera after its last change (gestures, animations included), or
+  /// null before the first one or if the view does not exist.
+  MapCamera? getCamera(int viewId);
 }
 
 /// Where the library is looked up, in this order: MLV_LIBRARY, then via
@@ -216,6 +244,8 @@ typedef _StyleImageDart =
       int,
       double,
     );
+typedef _GetCameraC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Double>);
+typedef _GetCameraDart = int Function(int, ffi.Pointer<ffi.Double>);
 typedef _StateC =
     ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32);
 typedef _StateDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
@@ -234,6 +264,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _StyleJsonDart? _styleJson;
   _GeoJsonDart? _geoJson;
   _StyleImageDart? _styleImage;
+  _GetCameraDart? _getCamera;
 
   /// Why loading failed, if it did.
   String? error;
@@ -276,6 +307,9 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       _geoJson = lib.lookupFunction<_GeoJsonC, _GeoJsonDart>('mlv_set_geojson');
       _styleImage = lib.lookupFunction<_StyleImageC, _StyleImageDart>(
         'mlv_set_style_image',
+      );
+      _getCamera = lib.lookupFunction<_GetCameraC, _GetCameraDart>(
+        'mlv_get_camera',
       );
       return true;
     } on Object catch (e) {
@@ -410,6 +444,25 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       return fn(viewId, id, buf, width, height, pixelRatio) == 0;
     } finally {
       calloc.free(id);
+      calloc.free(buf);
+    }
+  }
+
+  @override
+  MapCamera? getCamera(int viewId) {
+    final fn = _getCamera;
+    if (fn == null) return null;
+    final buf = calloc<ffi.Double>(5);
+    try {
+      if (fn(viewId, buf) != 0) return null;
+      return MapCamera(
+        latitude: buf[0],
+        longitude: buf[1],
+        zoom: buf[2],
+        bearing: buf[3],
+        pitch: buf[4],
+      );
+    } finally {
       calloc.free(buf);
     }
   }

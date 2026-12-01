@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -252,6 +253,41 @@ class MapView {
     g_object_unref(cam);
   }
 
+  // Reads the camera after it changed; camera() hands the last one out.
+  void QueryCamera() {
+    if (!map_ || torn_down_.load()) return;
+    maplibre_native_ffi_map_get_camera_async(
+        map_,
+        [](GObject* obj, GAsyncResult* res, gpointer self) {
+          auto* v = static_cast<MapView*>(self);
+          GError* err = nullptr;
+          MaplibreNativeFfiCameraQueryResult* r =
+              maplibre_native_ffi_map_get_camera_finish(MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err);
+          if (r == nullptr) {
+            if (err) g_error_free(err);
+            return;
+          }
+          {
+            std::scoped_lock const lock(v->camera_mutex_);
+            v->camera_ = {r->camera.center.latitude, r->camera.center.longitude, r->camera.zoom,
+                          r->camera.bearing, r->camera.pitch};
+            v->has_camera_ = true;
+          }
+          maplibre_native_ffi_camera_query_result_free(r);
+        },
+        this);
+  }
+
+ public:
+  // Last camera MapLibre reported: lat, lon, zoom, bearing, pitch.
+  bool camera(double out[5]) {
+    std::scoped_lock const lock(camera_mutex_);
+    if (!has_camera_) return false;
+    std::copy(camera_.begin(), camera_.end(), out);
+    return true;
+  }
+
+ public:
   void SetStyleJson(const std::string& json) {
     if (!map_) return;
     style_loaded_ = false;
@@ -336,6 +372,10 @@ class MapView {
       const auto* e = static_cast<const MaplibreNativeFfiRuntimeEvent*>(g_ptr_array_index(events, i));
       const auto type = maplibre_native_ffi_runtime_event_get_event_type(e);
       const char* msg = maplibre_native_ffi_runtime_event_get_message(e);
+      if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_CAMERA_DID_CHANGE) {
+        QueryCamera();
+        continue;
+      }
       if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_STYLE_LOADED) {
         style_loaded_ = true;
         for (const auto& [name, im] : images_by_name_) ApplyStyleImage(name, im);
@@ -392,7 +432,8 @@ class MapView {
         mopts, static_cast<MaplibreNativeFfiRuntimeEventFlag>(
                    MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_STYLE_LOADED |
                    MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_LOADING_FAILED |
-                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_RENDER_ERROR));
+                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_RENDER_ERROR |
+                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_CAMERA_DID_CHANGE));
     map_ = maplibre_native_ffi_runtime_create_map(runtime_, mopts, &err);
     g_object_unref(mopts);
     if (!map_) return Fail("map", err);
@@ -1109,6 +1150,9 @@ class MapView {
   std::atomic<bool> torn_down_{false};
   bool finished_ = false;
   bool style_loaded_ = false;
+  std::mutex camera_mutex_;
+  std::array<double, 5> camera_{};
+  bool has_camera_ = false;
   std::map<std::string, StyleImage> images_by_name_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
@@ -1359,6 +1403,16 @@ __attribute__((visibility("default"))) int mlv_set_geojson(int32_t id, const cha
   return mlv::WithView(id, [&](mlv::MapView* v) {
     v->Post([v, src = std::move(src), text = std::move(text)] { v->SetGeoJson(src, text); });
   });
+}
+
+// Last camera MapLibre reported after a change: out[0] lat, out[1] lon,
+// out[2] zoom, out[3] bearing (degrees, clockwise), out[4] pitch. 1 if
+// there is none yet, -1 if the view does not exist.
+__attribute__((visibility("default"))) int mlv_get_camera(int32_t id, double* out) {
+  if (out == nullptr) return -1;
+  int rc = -1;
+  mlv::WithView(id, [&](mlv::MapView* v) { rc = v->camera(out) ? 0 : 1; });
+  return rc;
 }
 
 // Adds or replaces style image @name: @width x @height premultiplied RGBA8

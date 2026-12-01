@@ -141,7 +141,7 @@ class _ExamplePageState extends State<ExamplePage> {
         'handed over ${s.submitted - p.submitted}/s  '
         'shown ${s.presented - p.presented}/s  '
         'errors ${s.submitErrors}  RSS ${rssMb()} MB  '
-        '${api.status(id) ?? '-'}';
+        '${api.status(id) ?? '-'}  ${api.getCamera(id) ?? ''}';
     stderr.writeln('[example] $text');
     setState(() => line = text);
   }
@@ -203,7 +203,38 @@ class _ExamplePageState extends State<ExamplePage> {
                     longitude: 8.6821,
                     zoom: 14,
                     api: api,
-                    onCreated: (id) => setState(() => viewId = id),
+                    onCreated: (id) {
+                      setState(() => viewId = id);
+                      // MLV_BEARING=<deg>: turn the map after 4 s (jump), then
+                      // ease back to north and to <deg> again with padding.
+                      final b = double.tryParse(
+                        Platform.environment['MLV_BEARING'] ?? '',
+                      );
+                      if (b != null) {
+                        Future<void>.delayed(const Duration(seconds: 4), () {
+                          stderr.writeln('[example] bearing $b jump');
+                          api.camera(
+                            id,
+                            latitude: 50.1109,
+                            longitude: 8.6821,
+                            zoom: 14,
+                            bearing: b,
+                          );
+                        });
+                        Future<void>.delayed(const Duration(seconds: 8), () {
+                          stderr.writeln('[example] bearing $b padded ease');
+                          api.cameraPadded(
+                            id,
+                            latitude: 50.1109,
+                            longitude: 8.6821,
+                            zoom: 14,
+                            bearing: b,
+                            padding: const EdgeInsets.only(top: 200),
+                            durationMs: 900,
+                          );
+                        });
+                      }
+                    },
                     onError: (message) {
                       stderr.writeln('[example] map failed: $message');
                       setState(() => failure = message);

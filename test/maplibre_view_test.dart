@@ -53,6 +53,9 @@ class FakeApi implements MaplibreNativeApi {
   ViewStatus? status(int viewId) => nextStatus;
 
   @override
+  MapCamera? getCamera(int viewId) => null;
+
+  @override
   bool cameraPadded(
     int viewId, {
     required double latitude,
