@@ -83,12 +83,32 @@ MaplibreView(
   zoom: 14,
   onCreated: (viewId) => api.camera(viewId, latitude: 50.11, longitude: 8.70, durationMs: 1000),
   onError: (message) => showOtherMap(message),   // view refused or style failed
+  mapKey: 'navigation',                          // keep the map across page switches
 )
 ```
 
+With `mapKey` the native map outlives the widget: on dispose it is parked for `keepAlive`
+(default 5 min) and the next `MaplibreView` with the same key takes it over with style, tiles and
+camera. A parked map does no GL work. On a Pi 4, 500 such switches kept RSS (215 MB) and open fds
+(98) flat.
+
+`MaplibreNativeApi` (FFI, one per process is enough) drives a view by its id:
+
+| Call | What |
+|---|---|
+| `camera`, `cameraPadded` | jump or ease; padding puts the center elsewhere, e.g. a car low on the screen |
+| `gesture` | pan and scale around a point (the widget does this for you) |
+| `setStyleJson` | replace the style; sources may be `mbtiles://` and `file://` |
+| `setGeoJson` | data of a GeoJSON source of the style (route, markers) |
+| `setStyleImage` | an icon for `icon-image`, premultiplied RGBA; kept across style loads |
+| `getCamera` | the camera after its last change (gestures and animations included) |
+| `status`, `stats` | phase and last error; frame counters |
+
 [example/](example/lib/main.dart) is a full-screen map with gestures, zoom buttons, a test drive
 (`MLV_AUTODRIVE=1`), a resize test (`MLV_RESIZE_TEST=<n>` toggles the map between full and 60 %
-width n times) and a frame counter with the view's status.
+width n times), a switch test (`MLV_SWITCH_TEST=<n>` removes and re-creates the map n times,
+`MLV_NO_KEY=1` without parking), a bearing test (`MLV_BEARING=<deg>`) and a frame counter with
+the view's status and camera.
 
 Environment of the native plugin: `MLV_MODE=egl|dmabuf` forces a path, `MLV_STYLE` overrides the
 style URL, `MLV_TRANSFORM` the layer transform of the EGLImage path, `MLV_PACE=<n>` how many frames may
@@ -96,8 +116,9 @@ wait for the display (0: no waiting).
 
 ## Status
 
-Pre-1.0, made for CarNine. What is still missing: keeping the map alive across view
-re-creation, a projection API for markers.
+Pre-1.0, made for CarNine. Known: without `mapKey`, every view creates and frees a MapLibre
+runtime, and RSS grows by about 0.5 MB per view on a Pi 4 (fds stay flat). Missing: a projection
+API (screen point ↔ coordinate).
 
 ## License
 
