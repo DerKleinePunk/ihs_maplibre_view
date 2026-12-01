@@ -254,7 +254,37 @@ class MapView {
 
   void SetStyleJson(const std::string& json) {
     if (!map_) return;
+    style_loaded_ = false;
     maplibre_native_ffi_map_set_style_json_async(map_, json.c_str(), nullptr, nullptr);
+  }
+
+  // Premultiplied RGBA, kept so it is set again after every style load.
+  struct StyleImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float pixel_ratio = 1;
+    std::string pixels;
+  };
+
+  void SetStyleImage(const std::string& name, StyleImage image) {
+    images_by_name_[name] = std::move(image);
+    if (style_loaded_) ApplyStyleImage(name, images_by_name_[name]);
+  }
+
+  void ApplyStyleImage(const std::string& name, const StyleImage& im) {
+    if (!map_) return;
+    MaplibreNativeFfiPremultipliedRgba8Image* img = maplibre_native_ffi_premultiplied_rgba8_image_new();
+    maplibre_native_ffi_premultiplied_rgba8_image_set_width(img, im.width);
+    maplibre_native_ffi_premultiplied_rgba8_image_set_height(img, im.height);
+    maplibre_native_ffi_premultiplied_rgba8_image_set_stride(img, im.width * 4);
+    GBytes* bytes = g_bytes_new(im.pixels.data(), im.pixels.size());
+    maplibre_native_ffi_premultiplied_rgba8_image_set_pixels(img, bytes);
+    g_bytes_unref(bytes);
+    MaplibreNativeFfiStyleImageOptions* opts = maplibre_native_ffi_style_image_options_new();
+    maplibre_native_ffi_style_image_options_set_pixel_ratio(opts, im.pixel_ratio);
+    maplibre_native_ffi_map_set_style_image_async(map_, name.c_str(), img, opts, nullptr, nullptr);
+    g_object_unref(opts);
+    g_object_unref(img);
   }
 
   void SetGeoJson(const std::string& source, const std::string& data) {
@@ -307,6 +337,8 @@ class MapView {
       const auto type = maplibre_native_ffi_runtime_event_get_event_type(e);
       const char* msg = maplibre_native_ffi_runtime_event_get_message(e);
       if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_STYLE_LOADED) {
+        style_loaded_ = true;
+        for (const auto& [name, im] : images_by_name_) ApplyStyleImage(name, im);
         int expected = static_cast<int>(ViewState::kStarting);
         state_.compare_exchange_strong(expected, static_cast<int>(ViewState::kReady));
       } else if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_LOADING_FAILED ||
@@ -1076,6 +1108,8 @@ class MapView {
   std::function<void(MapView*)> on_expired_;
   std::atomic<bool> torn_down_{false};
   bool finished_ = false;
+  bool style_loaded_ = false;
+  std::map<std::string, StyleImage> images_by_name_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
   std::mutex error_mutex_;
@@ -1324,6 +1358,27 @@ __attribute__((visibility("default"))) int mlv_set_geojson(int32_t id, const cha
   std::string text(data);
   return mlv::WithView(id, [&](mlv::MapView* v) {
     v->Post([v, src = std::move(src), text = std::move(text)] { v->SetGeoJson(src, text); });
+  });
+}
+
+// Adds or replaces style image @name: @width x @height premultiplied RGBA8
+// pixels (stride width*4), drawn at @pixel_ratio. Kept and set again after
+// each style load, so it can be sent before the style is there.
+__attribute__((visibility("default"))) int mlv_set_style_image(int32_t id, const char* name,
+                                                               const uint8_t* rgba,
+                                                               uint32_t width, uint32_t height,
+                                                               float pixel_ratio) {
+  if (name == nullptr || rgba == nullptr || width == 0 || height == 0) return -1;
+  mlv::MapView::StyleImage im;
+  im.width = width;
+  im.height = height;
+  im.pixel_ratio = pixel_ratio > 0 ? pixel_ratio : 1;
+  im.pixels.assign(reinterpret_cast<const char*>(rgba), static_cast<size_t>(width) * height * 4);
+  std::string key(name);
+  return mlv::WithView(id, [&](mlv::MapView* v) {
+    v->Post([v, key = std::move(key), im = std::move(im)]() mutable {
+      v->SetStyleImage(key, std::move(im));
+    });
   });
 }
 

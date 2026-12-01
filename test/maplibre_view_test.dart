@@ -74,6 +74,19 @@ class FakeApi implements MaplibreNativeApi {
   }
 
   @override
+  bool setStyleImage(
+    int viewId,
+    String name,
+    Uint8List rgba,
+    int width,
+    int height, {
+    double pixelRatio = 1,
+  }) {
+    calls.add('image $viewId $name ${width}x$height');
+    return true;
+  }
+
+  @override
   bool setGeoJson(int viewId, String sourceId, String geoJson) {
     calls.add('geojson $viewId $sourceId');
     return true;

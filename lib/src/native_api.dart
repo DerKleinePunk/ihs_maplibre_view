@@ -100,6 +100,18 @@ abstract class MaplibreNativeApi {
   /// Sets the data of the style's GeoJSON source [sourceId].
   bool setGeoJson(int viewId, String sourceId, String geoJson);
 
+  /// Adds or replaces the style image [name] (e.g. for `icon-image`):
+  /// [rgba] is [width] x [height] premultiplied RGBA8, drawn at
+  /// [pixelRatio]. Kept by the view and set again after each style load.
+  bool setStyleImage(
+    int viewId,
+    String name,
+    Uint8List rgba,
+    int width,
+    int height, {
+    double pixelRatio = 1,
+  });
+
   /// Pans by ([dx], [dy]) view pixels and/or scales by [scale] around
   /// ([anchorX], [anchorY]). false if the view is gone.
   bool gesture(
@@ -186,6 +198,24 @@ typedef _StyleJsonDart = int Function(int, ffi.Pointer<Utf8>);
 typedef _GeoJsonC =
     ffi.Int32 Function(ffi.Int32, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _GeoJsonDart = int Function(int, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _StyleImageC =
+    ffi.Int32 Function(
+      ffi.Int32,
+      ffi.Pointer<Utf8>,
+      ffi.Pointer<ffi.Uint8>,
+      ffi.Uint32,
+      ffi.Uint32,
+      ffi.Float,
+    );
+typedef _StyleImageDart =
+    int Function(
+      int,
+      ffi.Pointer<Utf8>,
+      ffi.Pointer<ffi.Uint8>,
+      int,
+      int,
+      double,
+    );
 typedef _StateC =
     ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32);
 typedef _StateDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
@@ -203,6 +233,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _CameraPaddedDart? _cameraPadded;
   _StyleJsonDart? _styleJson;
   _GeoJsonDart? _geoJson;
+  _StyleImageDart? _styleImage;
 
   /// Why loading failed, if it did.
   String? error;
@@ -243,6 +274,9 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
         'mlv_set_style_json',
       );
       _geoJson = lib.lookupFunction<_GeoJsonC, _GeoJsonDart>('mlv_set_geojson');
+      _styleImage = lib.lookupFunction<_StyleImageC, _StyleImageDart>(
+        'mlv_set_style_image',
+      );
       return true;
     } on Object catch (e) {
       error = '$e';
@@ -355,6 +389,28 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
     } finally {
       calloc.free(id);
       calloc.free(data);
+    }
+  }
+
+  @override
+  bool setStyleImage(
+    int viewId,
+    String name,
+    Uint8List rgba,
+    int width,
+    int height, {
+    double pixelRatio = 1,
+  }) {
+    final fn = _styleImage;
+    if (fn == null || rgba.length < width * height * 4) return false;
+    final id = name.toNativeUtf8();
+    final buf = calloc<ffi.Uint8>(rgba.length);
+    try {
+      buf.asTypedList(rgba.length).setAll(0, rgba);
+      return fn(viewId, id, buf, width, height, pixelRatio) == 0;
+    } finally {
+      calloc.free(id);
+      calloc.free(buf);
     }
   }
 
