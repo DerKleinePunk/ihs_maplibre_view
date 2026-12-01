@@ -37,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -112,8 +113,56 @@ class MapView {
 
   void Stop() {
     if (!thread_.joinable()) return;
-    Post([this] { Teardown(); });
+    if (!torn_down_.load()) Post([this] { Teardown(); });
     thread_.join();
+  }
+
+  // Runs @fn on the view's thread and waits for it (platform thread only).
+  void RunSync(std::function<void()> fn) {
+    std::promise<void> done;
+    Post([&] {
+      fn();
+      done.set_value();
+    });
+    done.get_future().wait();
+  }
+
+  const Config& config() const { return config_; }
+  Mode mode() const { return mode_; }
+
+  // The view is going away but the map stays: no more ihs_pv calls for it,
+  // frames released, then after keep_ms on_expired runs on the view's thread.
+  // Platform thread; returns once nothing touches the old view any more.
+  void Park(std::function<void(MapView*)> on_expired) {
+    RunSync([this, on_expired = std::move(on_expired)] {
+      view_ = nullptr;
+      suspended_.store(true);
+      ReleaseHeld();
+      waiting_present_.store(false);
+      presented_seen_.store(false);
+      presented_seq_.store(0);
+      ArmKeepTimeout(std::move(on_expired));
+    });
+  }
+
+  // A new view takes the parked map over: same thread, runtime, map, session.
+  void Adopt(int32_t id, IhsPlatformView* view, uint32_t w, uint32_t h, const Config& config) {
+    RunSync([=] {
+      CancelKeepTimeout();
+      id_ = id;
+      view_ = view;
+      if (!config.style.empty() && config.style != config_.style) {
+        maplibre_native_ffi_map_set_style_url_async(map_, config.style.c_str(), nullptr, nullptr);
+      }
+      config_ = config;
+      // A new view has an empty import cache; the shell sees the ring afresh.
+      Resize(w, h);
+      suspended_.store(false);
+      format_logged_ = false;
+      std::fprintf(stderr, "[maplibre_view] view %d: took over parked map '%s' (%ux%u)\n", id_,
+                   config_.key.c_str(), width_, height_);
+      Demand();
+    });
   }
 
   // Runs @fn on the view's thread.
@@ -128,7 +177,10 @@ class MapView {
         f, [](gpointer data) { delete static_cast<std::function<void()>*>(data); });
   }
 
-  void SetSuspended(bool s) { suspended_.store(s); }
+  void SetSuspended(bool s) {
+    const bool was = suspended_.exchange(s);
+    if (was && !s) Post([this] { Demand(); });
+  }
   void SetTransform(uint32_t t) { transform_ = t; }
   void SetMaxUnpresented(uint64_t n) { max_unpresented_ = n; }
   // Display thread: the frame submitted with @seq (and all before it) is on
@@ -163,7 +215,7 @@ class MapView {
       height_ = h;
     }
     // Same buffer ids, new buffers: let the shell drop its imports.
-    if (ihs_pv_retire_buffer != nullptr) {
+    if (ihs_pv_retire_buffer != nullptr && view_ != nullptr) {
       for (uint32_t i = 0; i < kRingSize; ++i) ihs_pv_retire_buffer(view_, i);
     }
     std::fprintf(stderr, "[maplibre_view] view %d: resized to %ux%u\n", id_, w, h);
@@ -172,11 +224,15 @@ class MapView {
 
   // --- camera, on the view's thread -------------------------------------
   void Camera(double lat, double lon, double zoom, double bearing,
-              double pitch, double duration_ms) {
+              double pitch, double duration_ms, const double* padding = nullptr) {
     if (!map_) return;
     MaplibreNativeFfiCameraOptions* cam = maplibre_native_ffi_camera_options_new();
     MaplibreNativeFfiLatLng ll{lat, lon};
     maplibre_native_ffi_camera_options_set_center(cam, &ll);
+    if (padding != nullptr) {
+      MaplibreNativeFfiEdgeInsets insets{padding[0], padding[1], padding[2], padding[3]};
+      maplibre_native_ffi_camera_options_set_padding(cam, &insets);
+    }
     if (zoom >= 0) maplibre_native_ffi_camera_options_set_zoom(cam, zoom);
     if (!std::isnan(bearing)) maplibre_native_ffi_camera_options_set_bearing(cam, bearing);
     if (!std::isnan(pitch)) maplibre_native_ffi_camera_options_set_pitch(cam, pitch);
@@ -194,6 +250,17 @@ class MapView {
     maplibre_native_ffi_map_update_camera_async(map_, upd, nullptr, nullptr);
     g_object_unref(upd);
     g_object_unref(cam);
+  }
+
+  void SetStyleJson(const std::string& json) {
+    if (!map_) return;
+    maplibre_native_ffi_map_set_style_json_async(map_, json.c_str(), nullptr, nullptr);
+  }
+
+  void SetGeoJson(const std::string& source, const std::string& data) {
+    if (!map_) return;
+    maplibre_native_ffi_map_set_geo_json_source_data_async(map_, source.c_str(), data.c_str(),
+                                                           nullptr, nullptr);
   }
 
   // Pan by (dx, dy) screen pixels, and/or scale around (ax, ay).
@@ -562,6 +629,10 @@ class MapView {
   }
 
   void SubmitImage(MaplibreNativeFfiAcquiredFrame* frame) {
+    if (view_ == nullptr) {  // parked
+      ReleaseFrame(frame);
+      return;
+    }
     GError* err = nullptr;
     MaplibreNativeFfiOpenGlTextureFrame* tf =
         maplibre_native_ffi_acquired_frame_get_open_gl_texture(frame, &err);
@@ -650,6 +721,39 @@ class MapView {
     Demand();
   }
 
+  void ArmKeepTimeout(std::function<void(MapView*)> on_expired) {
+    CancelKeepTimeout();
+    on_expired_ = std::move(on_expired);
+    keep_timeout_ = g_timeout_source_new(static_cast<guint>(std::max(1L, config_.keep_ms)));
+    g_source_set_callback(
+        keep_timeout_,
+        [](gpointer self) -> gboolean {
+          auto* v = static_cast<MapView*>(self);
+          g_source_unref(v->keep_timeout_);
+          v->keep_timeout_ = nullptr;
+          auto fn = std::move(v->on_expired_);
+          v->on_expired_ = nullptr;
+          if (fn) fn(v);
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+    g_source_attach(keep_timeout_, ctx_);
+  }
+
+  void CancelKeepTimeout() {
+    if (keep_timeout_ != nullptr) {
+      g_source_destroy(keep_timeout_);
+      g_source_unref(keep_timeout_);
+      keep_timeout_ = nullptr;
+    }
+    on_expired_ = nullptr;
+  }
+
+ public:
+  // On the view's thread: ends the loop; the object is deleted elsewhere.
+  void TeardownNow() { Teardown(); }
+
+ private:
   void ArmPresentTimeout() {
     if (present_timeout_ != nullptr) return;
     present_timeout_ = g_timeout_source_new(kPresentTimeoutMs);
@@ -707,6 +811,10 @@ class MapView {
   }
 
   void Submit(MaplibreNativeFfiAcquiredFrame* frame) {
+    if (view_ == nullptr) {  // parked
+      ReleaseFrame(frame);
+      return;
+    }
     GError* err = nullptr;
     MaplibreNativeFfiDmaBufFrame* buf = maplibre_native_ffi_acquired_frame_get_dma_buf(frame, &err);
     if (buf == nullptr) {
@@ -800,6 +908,8 @@ class MapView {
   }
 
   void Teardown() {
+    torn_down_.store(true);
+    CancelKeepTimeout();
     for (GSource** src : {&pacing_source_, &present_timeout_}) {
       if (*src) {
         g_source_destroy(*src);
@@ -842,11 +952,11 @@ class MapView {
     uint64_t free_after = 0;
   };
 
-  const int32_t id_;
-  IhsPlatformView* const view_;
+  int32_t id_;
+  IhsPlatformView* view_;
   uint32_t width_;
   uint32_t height_;
-  const Config config_;
+  Config config_;
   const Mode mode_;
   const EglShare egl_;
   EGLContext own_ctx_ = EGL_NO_CONTEXT;
@@ -879,6 +989,9 @@ class MapView {
   std::atomic<bool> presented_seen_{false};
   std::atomic<bool> waiting_present_{false};
   GSource* present_timeout_ = nullptr;
+  GSource* keep_timeout_ = nullptr;
+  std::function<void(MapView*)> on_expired_;
+  std::atomic<bool> torn_down_{false};
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
   std::mutex error_mutex_;
   std::string error_;
@@ -889,6 +1002,35 @@ class MapView {
 
 std::mutex g_views_mutex;
 std::map<int32_t, MapView*> g_views;
+// Maps whose view went away, by Config::key, until a new view takes them or
+// keep_ms runs out.
+std::map<std::string, MapView*> g_parked;
+
+// Ends a map that is not attached to a view: its thread tears down, another
+// thread joins and deletes it (never the platform thread waiting on it).
+void Retire(MapView* v, bool on_own_thread) {
+  if (on_own_thread) {
+    v->TeardownNow();
+  } else {
+    v->Post([v] { v->TeardownNow(); });
+  }
+  std::thread([v] { delete v; }).detach();
+}
+
+void OnKeepExpired(MapView* v) {
+  bool mine = false;
+  {
+    std::scoped_lock const lock(g_views_mutex);
+    const auto it = g_parked.find(v->config().key);
+    if (it != g_parked.end() && it->second == v) {
+      g_parked.erase(it);
+      mine = true;
+    }
+  }
+  if (!mine) return;  // taken over in the meantime
+  std::fprintf(stderr, "[maplibre_view] parked map '%s' released\n", v->config().key.c_str());
+  Retire(v, /*on_own_thread=*/true);
+}
 
 template <typename Fn>
 int WithView(int32_t id, Fn&& fn) {
@@ -901,9 +1043,24 @@ int WithView(int32_t id, Fn&& fn) {
 
 void OnDispose(void* user_data) {
   auto* v = static_cast<MapView*>(user_data);
+  const std::string key = v->config().key;
+  const bool park = !key.empty() && v->config().keep_ms > 0 && v->state() != ViewState::kFailed;
+  MapView* replaced = nullptr;
   {
     std::scoped_lock const lock(g_views_mutex);
     g_views.erase(v->id());
+    if (park) {
+      const auto it = g_parked.find(key);
+      if (it != g_parked.end()) replaced = it->second;
+      g_parked[key] = v;
+    }
+  }
+  if (replaced != nullptr) Retire(replaced, /*on_own_thread=*/false);
+  if (park) {
+    v->Park(&OnKeepExpired);  // returns once the old view is no longer used
+    std::fprintf(stderr, "[maplibre_view] view %d: map parked as '%s' for %ld ms\n", v->id(),
+                 key.c_str(), v->config().keep_ms);
+    return;
   }
   delete v;  // Stop() joins the thread
 }
@@ -976,6 +1133,29 @@ int Factory(const IhsPvCreateInfo* info, void* /*factory_user_data*/,
   if (const char* style = std::getenv("MLV_STYLE")) {  // NOLINT(concurrency-mt-unsafe)
     config.style = style;
   }
+  out_callbacks->struct_size = sizeof(*out_callbacks);
+  out_callbacks->dispose = &OnDispose;
+  out_callbacks->set_suspended = &OnSuspended;
+  out_callbacks->presented = &OnPresented;
+  out_callbacks->resize = &OnResize;
+  if (!config.key.empty()) {
+    MapView* parked = nullptr;
+    {
+      std::scoped_lock const lock(g_views_mutex);
+      const auto it = g_parked.find(config.key);
+      if (it != g_parked.end() && it->second->mode() == mode) {
+        parked = it->second;
+        g_parked.erase(it);
+      }
+    }
+    if (parked != nullptr) {
+      parked->Adopt(info->id, view, w, h, config);
+      *out_user_data = parked;
+      std::scoped_lock const lock(g_views_mutex);
+      g_views[info->id] = parked;
+      return IHS_PV_OK;
+    }
+  }
   auto* v = new MapView(info->id, view, w, h, std::move(config), mode, share);
   // GL textures have their origin at the bottom left: show them flipped
   // vertically (IHS_TRANSFORM_FLIPPED_180). MLV_TRANSFORM overrides it.
@@ -988,11 +1168,6 @@ int Factory(const IhsPvCreateInfo* info, void* /*factory_user_data*/,
   if (const char* pace = std::getenv("MLV_PACE")) {  // NOLINT(concurrency-mt-unsafe)
     v->SetMaxUnpresented(std::strtoull(pace, nullptr, 10));
   }
-  out_callbacks->struct_size = sizeof(*out_callbacks);
-  out_callbacks->dispose = &OnDispose;
-  out_callbacks->set_suspended = &OnSuspended;
-  out_callbacks->presented = &OnPresented;
-  out_callbacks->resize = &OnResize;
   *out_user_data = v;
   {
     std::scoped_lock const lock(g_views_mutex);
@@ -1027,6 +1202,43 @@ __attribute__((visibility("default"))) int mlv_camera(int32_t id, double lat, do
                                                       double pitch, double duration_ms) {
   return mlv::WithView(id, [=](mlv::MapView* v) {
     v->Post([=] { v->Camera(lat, lon, zoom, bearing, pitch, duration_ms); });
+  });
+}
+
+// Camera with padding (top, left, bottom, right in view pixels): the center
+// is placed in the middle of what the padding leaves, e.g. a car low on the
+// screen.
+__attribute__((visibility("default"))) int mlv_camera_padded(int32_t id, double lat, double lon,
+                                                             double zoom, double bearing,
+                                                             double pitch, double duration_ms,
+                                                             double top, double left,
+                                                             double bottom, double right) {
+  return mlv::WithView(id, [=](mlv::MapView* v) {
+    v->Post([=] {
+      const double padding[4] = {top, left, bottom, right};
+      v->Camera(lat, lon, zoom, bearing, pitch, duration_ms, padding);
+    });
+  });
+}
+
+// Replaces the style with @json (sources may use mbtiles:// and file:// URLs).
+__attribute__((visibility("default"))) int mlv_set_style_json(int32_t id, const char* json) {
+  if (json == nullptr) return -1;
+  std::string copy(json);
+  return mlv::WithView(id, [&](mlv::MapView* v) {
+    v->Post([v, copy = std::move(copy)] { v->SetStyleJson(copy); });
+  });
+}
+
+// Sets the data of the style's GeoJSON source @source (a FeatureCollection or
+// any GeoJSON text).
+__attribute__((visibility("default"))) int mlv_set_geojson(int32_t id, const char* source,
+                                                           const char* data) {
+  if (source == nullptr || data == nullptr) return -1;
+  std::string src(source);
+  std::string text(data);
+  return mlv::WithView(id, [&](mlv::MapView* v) {
+    v->Post([v, src = std::move(src), text = std::move(text)] { v->SetGeoJson(src, text); });
   });
 }
 

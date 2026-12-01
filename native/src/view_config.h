@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -57,10 +58,14 @@ struct Config {
   double lat = 0;
   double lon = 0;
   double zoom = 1;
+  // Non-empty: on dispose the map is parked under this key for keep_ms and a
+  // later view with the same key takes it over (style, tiles, camera kept).
+  std::string key;
+  long keep_ms = 300000;
 };
 
 // creationParams: UTF-8 text, one key=value per line (style, lat, lon,
-// zoom). Unknown keys and lines without '=' are ignored.
+// zoom, key, keep_ms). Unknown keys and lines without '=' are ignored.
 inline Config ParseConfig(const uint8_t* data, size_t size) {
   Config c;
   const std::string text(reinterpret_cast<const char*>(data),
@@ -80,6 +85,8 @@ inline Config ParseConfig(const uint8_t* data, size_t size) {
     else if (k == "lat") c.lat = std::strtod(v.c_str(), nullptr);
     else if (k == "lon") c.lon = std::strtod(v.c_str(), nullptr);
     else if (k == "zoom") c.zoom = std::strtod(v.c_str(), nullptr);
+    else if (k == "key") c.key = v;
+    else if (k == "keep_ms") c.keep_ms = std::max(0L, std::strtol(v.c_str(), nullptr, 10));
   }
   return c;
 }

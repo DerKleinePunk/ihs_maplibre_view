@@ -50,6 +50,17 @@ class _ExamplePageState extends State<ExamplePage> {
   /// Map at 60 % width instead of full screen (tests resize).
   bool narrow = false;
 
+  /// Map widget removed (tests parking and taking the map over).
+  bool hidden = false;
+
+  static int fdCount() {
+    try {
+      return Directory('/proc/self/fd').listSync().length;
+    } on Object {
+      return -1;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -59,6 +70,33 @@ class _ExamplePageState extends State<ExamplePage> {
         for (var i = 0; i < 2; i++) {
           await drive();
         }
+      });
+    }
+    // MLV_SWITCH_TEST=n: remove and re-create the map n times (1 s shown,
+    // 0.3 s gone), logging RSS and open fds every 50 switches.
+    final switches = int.tryParse(
+      Platform.environment['MLV_SWITCH_TEST'] ?? '',
+    );
+    if (switches != null) {
+      Future<void>.delayed(const Duration(seconds: 8), () async {
+        stderr.writeln('[example] switch 0 RSS ${rssMb()} MB fds ${fdCount()}');
+        for (var i = 1; i <= switches && mounted; i++) {
+          setState(() => hidden = true);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          setState(() {
+            hidden = false;
+            viewId = null;
+            last = null;
+          });
+          await Future<void>.delayed(const Duration(seconds: 1));
+          if (i % 50 == 0) {
+            stderr.writeln(
+              '[example] switch $i RSS ${rssMb()} MB fds ${fdCount()} '
+              '${viewId == null ? 'no view' : api.status(viewId!)}',
+            );
+          }
+        }
+        stderr.writeln('[example] switch test done');
       });
     }
     // MLV_RESIZE_TEST=n: switch between full and 60 % width n times, 2 s apart.
@@ -154,21 +192,26 @@ class _ExamplePageState extends State<ExamplePage> {
             top: 0,
             bottom: 0,
             right: narrow ? MediaQuery.sizeOf(context).width * 0.4 : 0,
-            child: MaplibreView(
-              styleUrl: Platform.environment['MLV_STYLE'] ?? defaultStyle,
-              latitude: 50.1109,
-              longitude: 8.6821,
-              zoom: 14,
-              api: api,
-              onCreated: (id) => setState(() => viewId = id),
-              onError: (message) {
-                stderr.writeln('[example] map failed: $message');
-                setState(() => failure = message);
-              },
-              unavailable: Center(
-                child: Text(failure ?? 'libmaplibre_view.so not loaded'),
-              ),
-            ),
+            child: hidden
+                ? const ColoredBox(color: Colors.black)
+                : MaplibreView(
+                    mapKey: Platform.environment['MLV_NO_KEY'] == '1'
+                        ? null
+                        : 'example',
+                    styleUrl: Platform.environment['MLV_STYLE'] ?? defaultStyle,
+                    latitude: 50.1109,
+                    longitude: 8.6821,
+                    zoom: 14,
+                    api: api,
+                    onCreated: (id) => setState(() => viewId = id),
+                    onError: (message) {
+                      stderr.writeln('[example] map failed: $message');
+                      setState(() => failure = message);
+                    },
+                    unavailable: Center(
+                      child: Text(failure ?? 'libmaplibre_view.so not loaded'),
+                    ),
+                  ),
           ),
           Positioned(
             left: 8,

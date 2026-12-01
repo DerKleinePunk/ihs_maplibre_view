@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show EdgeInsets;
 
 /// View type registered by native/src/maplibre_view.cc.
 const String maplibreViewType = 'local_map/maplibre';
@@ -80,6 +81,25 @@ abstract class MaplibreNativeApi {
     double durationMs = 0,
   });
 
+  /// Like [camera], with [padding] (view pixels): the center lands in the
+  /// middle of the area the padding leaves, e.g. the car low on the screen.
+  bool cameraPadded(
+    int viewId, {
+    required double latitude,
+    required double longitude,
+    required EdgeInsets padding,
+    double zoom = -1,
+    double bearing = double.nan,
+    double pitch = double.nan,
+    double durationMs = 0,
+  });
+
+  /// Replaces the style. Sources may use `mbtiles://` and `file://` URLs.
+  bool setStyleJson(int viewId, String json);
+
+  /// Sets the data of the style's GeoJSON source [sourceId].
+  bool setGeoJson(int viewId, String sourceId, String geoJson);
+
   /// Pans by ([dx], [dy]) view pixels and/or scales by [scale] around
   /// ([anchorX], [anchorY]). false if the view is gone.
   bool gesture(
@@ -133,6 +153,39 @@ typedef _GestureDart =
     int Function(int, int, double, double, double, double, double);
 typedef _StatsC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint64>);
 typedef _StatsDart = int Function(int, ffi.Pointer<ffi.Uint64>);
+typedef _CameraPaddedC =
+    ffi.Int32 Function(
+      ffi.Int32,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+      ffi.Double,
+    );
+typedef _CameraPaddedDart =
+    int Function(
+      int,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+    );
+typedef _StyleJsonC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<Utf8>);
+typedef _StyleJsonDart = int Function(int, ffi.Pointer<Utf8>);
+typedef _GeoJsonC =
+    ffi.Int32 Function(ffi.Int32, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _GeoJsonDart = int Function(int, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _StateC =
     ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32);
 typedef _StateDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
@@ -147,6 +200,9 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _GestureDart? _gesture;
   _StatsDart? _stats;
   _StateDart? _state;
+  _CameraPaddedDart? _cameraPadded;
+  _StyleJsonDart? _styleJson;
+  _GeoJsonDart? _geoJson;
 
   /// Why loading failed, if it did.
   String? error;
@@ -163,8 +219,14 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
     throw StateError('${_candidates.join(', ')}: $last');
   }
 
+  bool? _registered;
+
+  /// Loads the library and registers the view type once; later calls return
+  /// the first result.
   @override
-  bool register() {
+  bool register() => _registered ??= _register();
+
+  bool _register() {
     try {
       final lib = _open();
       lib.lookupFunction<ffi.Int32 Function(), int Function()>(
@@ -174,6 +236,13 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       _gesture = lib.lookupFunction<_GestureC, _GestureDart>('mlv_gesture');
       _stats = lib.lookupFunction<_StatsC, _StatsDart>('mlv_stats');
       _state = lib.lookupFunction<_StateC, _StateDart>('mlv_state');
+      _cameraPadded = lib.lookupFunction<_CameraPaddedC, _CameraPaddedDart>(
+        'mlv_camera_padded',
+      );
+      _styleJson = lib.lookupFunction<_StyleJsonC, _StyleJsonDart>(
+        'mlv_set_style_json',
+      );
+      _geoJson = lib.lookupFunction<_GeoJsonC, _GeoJsonDart>('mlv_set_geojson');
       return true;
     } on Object catch (e) {
       error = '$e';
@@ -233,6 +302,59 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       );
     } finally {
       calloc.free(buf);
+    }
+  }
+
+  @override
+  bool cameraPadded(
+    int viewId, {
+    required double latitude,
+    required double longitude,
+    required EdgeInsets padding,
+    double zoom = -1,
+    double bearing = double.nan,
+    double pitch = double.nan,
+    double durationMs = 0,
+  }) =>
+      (_cameraPadded?.call(
+            viewId,
+            latitude,
+            longitude,
+            zoom,
+            bearing,
+            pitch,
+            durationMs,
+            padding.top,
+            padding.left,
+            padding.bottom,
+            padding.right,
+          ) ??
+          -1) ==
+      0;
+
+  @override
+  bool setStyleJson(int viewId, String json) {
+    final fn = _styleJson;
+    if (fn == null) return false;
+    final text = json.toNativeUtf8();
+    try {
+      return fn(viewId, text) == 0;
+    } finally {
+      calloc.free(text);
+    }
+  }
+
+  @override
+  bool setGeoJson(int viewId, String sourceId, String geoJson) {
+    final fn = _geoJson;
+    if (fn == null) return false;
+    final id = sourceId.toNativeUtf8();
+    final data = geoJson.toNativeUtf8();
+    try {
+      return fn(viewId, id, data) == 0;
+    } finally {
+      calloc.free(id);
+      calloc.free(data);
     }
   }
 

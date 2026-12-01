@@ -51,6 +51,33 @@ class FakeApi implements MaplibreNativeApi {
 
   @override
   ViewStatus? status(int viewId) => nextStatus;
+
+  @override
+  bool cameraPadded(
+    int viewId, {
+    required double latitude,
+    required double longitude,
+    required EdgeInsets padding,
+    double zoom = -1,
+    double bearing = double.nan,
+    double pitch = double.nan,
+    double durationMs = 0,
+  }) {
+    calls.add('cameraPadded $viewId $latitude $longitude');
+    return true;
+  }
+
+  @override
+  bool setStyleJson(int viewId, String json) {
+    calls.add('style $viewId');
+    return true;
+  }
+
+  @override
+  bool setGeoJson(int viewId, String sourceId, String geoJson) {
+    calls.add('geojson $viewId $sourceId');
+    return true;
+  }
 }
 
 /// Records platform_views calls; [failCreate] makes 'create' throw like a
@@ -90,6 +117,24 @@ void main() {
         text,
         'style=file:///maps/style.json\nlat=50.1109\nlon=8.6821\nzoom=14.0\n',
       );
+    });
+
+    test('adds key and keep_ms only with a map key', () {
+      final text = utf8.decode(
+        encodeCreationParams(
+          styleUrl: 's',
+          latitude: 0,
+          longitude: 0,
+          zoom: 1,
+          mapKey: 'nav',
+          keepAlive: const Duration(seconds: 30),
+        ),
+      );
+      expect(text, endsWith('key=nav\nkeep_ms=30000\n'));
+      final plain = utf8.decode(
+        encodeCreationParams(styleUrl: 's', latitude: 0, longitude: 0, zoom: 1),
+      );
+      expect(plain, isNot(contains('key=')));
     });
 
     test('a newline in the URL cannot inject another key', () {
@@ -144,6 +189,8 @@ void main() {
     );
     final api = FakeApi();
     int? viewId;
+    final phases = <GesturePhase>[];
+    var panX = 0.0;
     await tester.pumpWidget(
       MaterialApp(
         home: MaplibreView(
@@ -152,6 +199,10 @@ void main() {
           longitude: 8,
           api: api,
           onCreated: (id) => viewId = id,
+          onGesture: (phase, pan, scale) {
+            phases.add(phase);
+            panX += pan.dx;
+          },
         ),
       ),
     );
@@ -170,6 +221,9 @@ void main() {
     expect(api.calls, contains('gesture $viewId begin 0.0 0.0'));
     expect(api.calls.where((c) => c.contains(' update ')), isNotEmpty);
     expect(api.calls.last, 'gesture $viewId end 0.0 0.0');
+    expect(phases.first, GesturePhase.begin);
+    expect(phases.last, GesturePhase.end);
+    expect(panX, greaterThan(0));
   });
 
   testWidgets('falls back and reports when the style fails to load', (

@@ -18,12 +18,18 @@ Uint8List encodeCreationParams({
   required double latitude,
   required double longitude,
   required double zoom,
+  String? mapKey,
+  Duration keepAlive = const Duration(minutes: 5),
 }) {
   final lines = [
     'style=${styleUrl.replaceAll('\n', '')}',
     'lat=$latitude',
     'lon=$longitude',
     'zoom=$zoom',
+    if (mapKey != null && mapKey.isNotEmpty) ...[
+      'key=${mapKey.replaceAll('\n', '')}',
+      'keep_ms=${keepAlive.inMilliseconds}',
+    ],
   ];
   return Uint8List.fromList(utf8.encode('${lines.join('\n')}\n'));
 }
@@ -40,9 +46,12 @@ class MaplibreView extends StatefulWidget {
     required this.latitude,
     required this.longitude,
     this.zoom = 14,
+    this.mapKey,
+    this.keepAlive = const Duration(minutes: 5),
     this.api,
     this.onCreated,
     this.onError,
+    this.onGesture,
     this.enableGestures = true,
     this.unavailable = const SizedBox.shrink(),
   });
@@ -54,6 +63,15 @@ class MaplibreView extends StatefulWidget {
   final double latitude;
   final double longitude;
   final double zoom;
+
+  /// When set, the native map outlives this widget: on dispose it is kept for
+  /// [keepAlive], and the next [MaplibreView] with the same key takes it over
+  /// with style, loaded tiles and camera (the initial camera given here is
+  /// then not applied). Use one key per map, e.g. 'navigation'.
+  final String? mapKey;
+
+  /// How long a map with [mapKey] waits for a new view before it is freed.
+  final Duration keepAlive;
 
   /// Native API; defaults to [FfiMaplibreNativeApi].
   final MaplibreNativeApi? api;
@@ -67,6 +85,12 @@ class MaplibreView extends StatefulWidget {
   /// shown from then on, so a host can fall back to another map.
   final ValueChanged<String>? onError;
 
+  /// Called for each gesture step the map applies: [GesturePhase.begin],
+  /// then updates with the pan in view pixels and the scale factor of this
+  /// step (1 = none), then [GesturePhase.end]. Lets a host end a follow mode
+  /// on a drag or keep track of the zoom (log2 of the scale product).
+  final void Function(GesturePhase phase, Offset pan, double scale)? onGesture;
+
   /// Pan and pinch move the map (handled in Flutter, sent as camera deltas).
   final bool enableGestures;
 
@@ -79,7 +103,9 @@ class MaplibreView extends StatefulWidget {
 }
 
 class _MaplibreViewState extends State<MaplibreView> {
-  late final MaplibreNativeApi _api = widget.api ?? FfiMaplibreNativeApi();
+  /// One library handle for all views without their own [MaplibreView.api].
+  static final MaplibreNativeApi _defaultApi = FfiMaplibreNativeApi();
+  late final MaplibreNativeApi _api = widget.api ?? _defaultApi;
   late final bool _registered = _api.register();
   int? _viewId;
   _ViewController? _controller;
@@ -133,6 +159,7 @@ class _MaplibreViewState extends State<MaplibreView> {
     _lastScale = 1;
     final id = _viewId;
     if (id != null) _api.gesture(id, GesturePhase.begin);
+    widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
   }
 
   void _onScaleUpdate(ScaleUpdateDetails d) {
@@ -151,11 +178,13 @@ class _MaplibreViewState extends State<MaplibreView> {
       anchorX: d.localFocalPoint.dx,
       anchorY: d.localFocalPoint.dy,
     );
+    widget.onGesture?.call(GesturePhase.update, delta, scale);
   }
 
   void _onScaleEnd(ScaleEndDetails d) {
     final id = _viewId;
     if (id != null) _api.gesture(id, GesturePhase.end);
+    widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
   }
 
   @override
@@ -186,6 +215,8 @@ class _MaplibreViewState extends State<MaplibreView> {
                 latitude: widget.latitude,
                 longitude: widget.longitude,
                 zoom: widget.zoom,
+                mapKey: widget.mapKey,
+                keepAlive: widget.keepAlive,
               ),
               size: physical,
             );

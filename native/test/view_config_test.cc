@@ -70,6 +70,15 @@ void TestParseConfig() {
 int main() {
   TestChooseMode();
   TestParseConfig();
+  {
+    const char* text = "key=nav\nkeep_ms=5000\n";
+    const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+    Check(c.key == "nav" && c.keep_ms == 5000, "key and keep_ms");
+    const char* neg = "keep_ms=-3";
+    Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(neg), std::strlen(neg)).keep_ms == 0,
+          "negative keep_ms");
+    Check(mlv::ParseConfig(nullptr, 0).key.empty(), "no key by default");
+  }
   if (g_failures == 0) std::printf("view_config_test: ok\n");
   return g_failures == 0 ? 0 : 1;
 }
