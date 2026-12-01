@@ -42,6 +42,7 @@ class MaplibreView extends StatefulWidget {
     this.zoom = 14,
     this.api,
     this.onCreated,
+    this.onError,
     this.enableGestures = true,
     this.unavailable = const SizedBox.shrink(),
   });
@@ -61,10 +62,16 @@ class MaplibreView extends StatefulWidget {
   /// [MaplibreNativeApi.camera] and friends.
   final ValueChanged<int>? onCreated;
 
+  /// Called once if the map fails: the shell refused the view (no platform
+  /// views, no EGL), or MapLibre could not load the style. [unavailable] is
+  /// shown from then on, so a host can fall back to another map.
+  final ValueChanged<String>? onError;
+
   /// Pan and pinch move the map (handled in Flutter, sent as camera deltas).
   final bool enableGestures;
 
-  /// Shown instead of the map when the native library could not be loaded.
+  /// Shown instead of the map when the native library could not be loaded,
+  /// the view could not be created, or the map failed (see [onError]).
   final Widget unavailable;
 
   @override
@@ -75,8 +82,51 @@ class _MaplibreViewState extends State<MaplibreView> {
   late final MaplibreNativeApi _api = widget.api ?? FfiMaplibreNativeApi();
   late final bool _registered = _api.register();
   int? _viewId;
+  _ViewController? _controller;
+  Timer? _statusTimer;
+  String? _failure;
   Offset? _lastFocal;
   double _lastScale = 1;
+
+  /// How often the native phase is polled until the style has loaded.
+  static const _statusPeriod = Duration(milliseconds: 250);
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    super.dispose();
+  }
+
+  void _fail(String message) {
+    _statusTimer?.cancel();
+    if (!mounted || _failure != null) return;
+    debugPrint('[ihs_maplibre_view] $message');
+    setState(() => _failure = message);
+    widget.onError?.call(message);
+  }
+
+  void _watchStatus(int id) {
+    _statusTimer = Timer.periodic(_statusPeriod, (timer) {
+      final status = _api.status(id);
+      if (status == null) return;
+      switch (status.phase) {
+        case MapPhase.starting:
+          break;
+        case MapPhase.ready:
+          timer.cancel();
+        case MapPhase.failed:
+          _fail(status.message.isEmpty ? 'map failed' : status.message);
+      }
+    });
+  }
+
+  void _resizeTo(Size physical) {
+    final controller = _controller;
+    if (controller == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(controller.resize(physical));
+    });
+  }
 
   void _onScaleStart(ScaleStartDetails d) {
     _lastFocal = d.localFocalPoint;
@@ -110,10 +160,17 @@ class _MaplibreViewState extends State<MaplibreView> {
 
   @override
   Widget build(BuildContext context) {
-    if (!_registered) return widget.unavailable;
+    if (!_registered || _failure != null) return widget.unavailable;
     final view = LayoutBuilder(
       builder: (context, constraints) {
         final dpr = MediaQuery.devicePixelRatioOf(context);
+        final physical = Size(
+          math.max(1, constraints.maxWidth * dpr),
+          math.max(1, constraints.maxHeight * dpr),
+        );
+        if (_controller != null && _controller!.size != physical) {
+          _resizeTo(physical);
+        }
         return PlatformViewLink(
           viewType: maplibreViewType,
           surfaceFactory: (context, controller) => PlatformViewSurface(
@@ -130,16 +187,17 @@ class _MaplibreViewState extends State<MaplibreView> {
                 longitude: widget.longitude,
                 zoom: widget.zoom,
               ),
-              width: math.max(1, constraints.maxWidth * dpr),
-              height: math.max(1, constraints.maxHeight * dpr),
+              size: physical,
             );
+            _controller = controller;
             unawaited(
               controller.create().then((_) {
                 params.onPlatformViewCreated(params.id);
                 if (!mounted) return;
                 _viewId = params.id;
+                _watchStatus(params.id);
                 widget.onCreated?.call(params.id);
-              }),
+              }, onError: (Object e) => _fail('view not created: $e')),
             );
             return controller;
           },
@@ -160,17 +218,13 @@ class _MaplibreViewState extends State<MaplibreView> {
 /// Creates the view over the flutter/platform_views channel, like pv_bench in
 /// ivi-homescreen (test/integration/pv_bench/lib/main.dart).
 class _ViewController extends PlatformViewController {
-  _ViewController({
-    required this.id,
-    required this.params,
-    required this.width,
-    required this.height,
-  });
+  _ViewController({required this.id, required this.params, required this.size});
 
   final int id;
   final Uint8List params;
-  final double width;
-  final double height;
+
+  /// Size in physical pixels, as last sent to the shell.
+  Size size;
   bool _created = false;
   Future<void>? _creation;
 
@@ -185,15 +239,38 @@ class _ViewController extends PlatformViewController {
       _creation ??= _createOnce();
 
   Future<void> _createOnce() async {
+    final sent = size;
     await SystemChannels.platform_views.invokeMethod<void>('create', {
       'id': id,
       'viewType': maplibreViewType,
       'direction': 0,
-      'width': width,
-      'height': height,
+      'width': sent.width,
+      'height': sent.height,
       'params': params,
     });
     _created = true;
+    _sent = sent;
+    // The layout may have changed while the view was being created.
+    if (size != sent) await _sendSize();
+  }
+
+  Size? _sent;
+
+  /// Sends a new size; the native view renders at it (IhsPvCallbacks.resize).
+  Future<void> resize(Size physical) async {
+    size = physical;
+    if (_created) await _sendSize();
+  }
+
+  Future<void> _sendSize() async {
+    final physical = size;
+    if (physical == _sent) return;
+    _sent = physical;
+    await SystemChannels.platform_views.invokeMethod<void>('resize', {
+      'id': id,
+      'width': physical.width,
+      'height': physical.height,
+    });
   }
 
   @override

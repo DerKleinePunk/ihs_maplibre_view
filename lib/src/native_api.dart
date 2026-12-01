@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 
@@ -33,6 +34,34 @@ class ViewStats {
   final int submitErrors;
 }
 
+/// Where a view stands, see [MaplibreNativeApi.status].
+enum MapPhase {
+  /// Style not loaded yet.
+  starting,
+
+  /// Style loaded, the map draws.
+  ready,
+
+  /// The view could not start or its style failed to load; the host should
+  /// show another map.
+  failed,
+}
+
+/// Phase and last error message of one view.
+@immutable
+class ViewStatus {
+  const ViewStatus(this.phase, [this.message = '']);
+
+  final MapPhase phase;
+
+  /// Last error MapLibre reported, also a non-fatal one after [MapPhase.ready]
+  /// (e.g. a tile that failed). Empty if none.
+  final String message;
+
+  @override
+  String toString() => message.isEmpty ? phase.name : '${phase.name}: $message';
+}
+
 /// What the widget needs from the native library. A separate interface so
 /// tests run without the library.
 abstract class MaplibreNativeApi {
@@ -65,6 +94,9 @@ abstract class MaplibreNativeApi {
 
   /// Frame counters, or null if the view does not exist.
   ViewStats? stats(int viewId);
+
+  /// Phase and last error, or null if the view does not exist.
+  ViewStatus? status(int viewId);
 }
 
 /// Where the library is looked up, in this order: MLV_LIBRARY, then via
@@ -101,6 +133,9 @@ typedef _GestureDart =
     int Function(int, int, double, double, double, double, double);
 typedef _StatsC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint64>);
 typedef _StatsDart = int Function(int, ffi.Pointer<ffi.Uint64>);
+typedef _StateC =
+    ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32);
+typedef _StateDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
 
 /// [MaplibreNativeApi] backed by libmaplibre_view.so.
 class FfiMaplibreNativeApi implements MaplibreNativeApi {
@@ -111,6 +146,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _CameraDart? _camera;
   _GestureDart? _gesture;
   _StatsDart? _stats;
+  _StateDart? _state;
 
   /// Why loading failed, if it did.
   String? error;
@@ -137,6 +173,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       _camera = lib.lookupFunction<_CameraC, _CameraDart>('mlv_camera');
       _gesture = lib.lookupFunction<_GestureC, _GestureDart>('mlv_gesture');
       _stats = lib.lookupFunction<_StatsC, _StatsDart>('mlv_stats');
+      _state = lib.lookupFunction<_StateC, _StateDart>('mlv_state');
       return true;
     } on Object catch (e) {
       error = '$e';
@@ -194,6 +231,25 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
         presented: buf[2],
         submitErrors: buf[3],
       );
+    } finally {
+      calloc.free(buf);
+    }
+  }
+
+  @override
+  ViewStatus? status(int viewId) {
+    final fn = _state;
+    if (fn == null) return null;
+    const size = 512;
+    final buf = calloc<ffi.Uint8>(size);
+    try {
+      final state = fn(viewId, buf, size);
+      if (state < 0 || state >= MapPhase.values.length) return null;
+      final message = utf8.decode(
+        buf.asTypedList(size).takeWhile((b) => b != 0).toList(),
+        allowMalformed: true,
+      );
+      return ViewStatus(MapPhase.values[state], message);
     } finally {
       calloc.free(buf);
     }

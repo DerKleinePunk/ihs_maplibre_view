@@ -9,6 +9,7 @@ class FakeApi implements MaplibreNativeApi {
   FakeApi({this.loads = true});
 
   final bool loads;
+  ViewStatus nextStatus = const ViewStatus(MapPhase.starting);
   final List<String> calls = [];
 
   @override
@@ -47,6 +48,29 @@ class FakeApi implements MaplibreNativeApi {
 
   @override
   ViewStats? stats(int viewId) => null;
+
+  @override
+  ViewStatus? status(int viewId) => nextStatus;
+}
+
+/// Records platform_views calls; [failCreate] makes 'create' throw like a
+/// factory that returned IHS_PV_ERR_UNSUPPORTED.
+List<MethodCall> mockPlatformViews(
+  WidgetTester tester, {
+  bool failCreate = false,
+}) {
+  final calls = <MethodCall>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform_views,
+    (call) async {
+      calls.add(call);
+      if (failCreate && call.method == 'create') {
+        throw PlatformException(code: 'error', message: 'unsupported');
+      }
+      return null;
+    },
+  );
+  return calls;
 }
 
 void main() {
@@ -92,9 +116,7 @@ void main() {
     expect(libraryCandidates({}).first, 'libmaplibre_view.so');
   });
 
-  testWidgets('shows the fallback when the library is missing', (
-    tester,
-  ) async {
+  testWidgets('shows the fallback when the library is missing', (tester) async {
     final api = FakeApi(loads: false);
     await tester.pumpWidget(
       MaplibreView(
@@ -148,5 +170,89 @@ void main() {
     expect(api.calls, contains('gesture $viewId begin 0.0 0.0'));
     expect(api.calls.where((c) => c.contains(' update ')), isNotEmpty);
     expect(api.calls.last, 'gesture $viewId end 0.0 0.0');
+  });
+
+  testWidgets('falls back and reports when the style fails to load', (
+    tester,
+  ) async {
+    mockPlatformViews(tester);
+    final api = FakeApi();
+    final errors = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///missing.json',
+          latitude: 0,
+          longitude: 0,
+          api: api,
+          onError: errors.add,
+          unavailable: const Text('fallback'),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('fallback'), findsNothing);
+
+    api.nextStatus = const ViewStatus(MapPhase.failed, 'style not found');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('fallback'), findsOneWidget);
+    expect(errors, ['style not found']);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(errors, hasLength(1));
+  });
+
+  testWidgets('falls back when the shell refuses the view', (tester) async {
+    mockPlatformViews(tester, failCreate: true);
+    final errors = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 0,
+          longitude: 0,
+          api: FakeApi(),
+          onError: errors.add,
+          unavailable: const Text('fallback'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('fallback'), findsOneWidget);
+    expect(errors.single, contains('view not created'));
+  });
+
+  testWidgets('sends the new physical size when the layout changes', (
+    tester,
+  ) async {
+    final calls = mockPlatformViews(tester);
+    final api = FakeApi()..nextStatus = const ViewStatus(MapPhase.ready);
+    Widget sized(double w) => MaterialApp(
+      home: Center(
+        child: SizedBox(
+          width: w,
+          height: 200,
+          child: MaplibreView(
+            styleUrl: 'file:///s.json',
+            latitude: 0,
+            longitude: 0,
+            api: api,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(sized(300));
+    await tester.pumpAndSettle();
+    final dpr = tester.view.devicePixelRatio;
+    final create = calls.firstWhere((c) => c.method == 'create');
+    expect((create.arguments as Map)['width'], 300 * dpr);
+
+    await tester.pumpWidget(sized(400));
+    await tester.pumpAndSettle();
+    final resize = calls.where((c) => c.method == 'resize').toList();
+    expect(resize, hasLength(1));
+    expect((resize.single.arguments as Map)['width'], 400 * dpr);
+    expect((resize.single.arguments as Map)['height'], 200 * dpr);
   });
 }

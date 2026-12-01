@@ -55,6 +55,12 @@ constexpr const char* kViewType = "local_map/maplibre";
 constexpr uint32_t kRingSize = 4;
 constexpr size_t kMaxHeld = 2;  // frames the shell may still be reading
 constexpr int kMinFrameMs = 15;  // ~60 fps cap for demands
+// Frames submitted but not yet reported presented before a redraw waits for
+// the display. MLV_PACE=<n> overrides it, 0 turns the wait off.
+constexpr uint64_t kMaxUnpresented = 3;
+// A redraw waiting for presented goes ahead after this anyway (a backend
+// that drops the report, a frame replaced before it was shown).
+constexpr guint kPresentTimeoutMs = 100;
 constexpr uint32_t kFourccArgb8888 = 0x34325241;  // 'AR24'
 constexpr uint32_t kFourccXrgb8888 = 0x34325258;  // 'XR24'
 constexpr uint64_t kModLinear = 0;
@@ -85,6 +91,9 @@ void LogError(int32_t id, const char* what, GError* err) {
                err ? err->message : "?");
   if (err) g_error_free(err);
 }
+
+// What mlv_state() reports.
+enum class ViewState : int { kStarting = 0, kReady = 1, kFailed = 2 };
 
 class MapView {
  public:
@@ -121,8 +130,44 @@ class MapView {
 
   void SetSuspended(bool s) { suspended_.store(s); }
   void SetTransform(uint32_t t) { transform_ = t; }
-  void OnPresented() { stats_.presented.fetch_add(1); }
+  void SetMaxUnpresented(uint64_t n) { max_unpresented_ = n; }
+  // Display thread: the frame submitted with @seq (and all before it) is on
+  // screen or superseded. Wakes a redraw that waited for it.
+  void OnPresented(uint64_t seq) {
+    stats_.presented.fetch_add(1);
+    if (seq == 0) return;  // ihs_pv_submit: no sequence to pace on
+    presented_seen_.store(true);
+    uint64_t prev = presented_seq_.load();
+    while (seq > prev && !presented_seq_.compare_exchange_weak(prev, seq)) {
+    }
+    if (waiting_present_.exchange(false)) Post([this] { OnRedraw(); });
+  }
   Stats& stats() { return stats_; }
+
+  ViewState state() const { return static_cast<ViewState>(state_.load()); }
+  std::string error() {
+    std::scoped_lock const lock(error_mutex_);
+    return error_;
+  }
+
+  // New size in physical pixels, on the view's thread.
+  void Resize(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || (w == width_ && h == height_) || !session_) return;
+    ReleaseHeld();
+    if (mode_ == Mode::kEglImage) {
+      ResizeEglTextures(w, h);
+    } else {
+      MaplibreNativeFfiLogicalSize size{w, h};
+      maplibre_native_ffi_render_session_resize_async(session_, &size, nullptr, nullptr);
+      width_ = w;
+      height_ = h;
+    }
+    // Same buffer ids, new buffers: let the shell drop its imports.
+    if (ihs_pv_retire_buffer != nullptr) {
+      for (uint32_t i = 0; i < kRingSize; ++i) ihs_pv_retire_buffer(view_, i);
+    }
+    std::fprintf(stderr, "[maplibre_view] view %d: resized to %ux%u\n", id_, w, h);
+  }
   int32_t id() const { return id_; }
 
   // --- camera, on the view's thread -------------------------------------
@@ -176,6 +221,37 @@ class MapView {
     ready_cv_.wait(lock, [this] { return ctx_ready_; });
   }
 
+  void SetError(const std::string& what) {
+    std::scoped_lock const lock(error_mutex_);
+    error_ = what;
+  }
+
+  void Fail(const char* what, GError* err) {
+    SetError(std::string(what) + ": " + (err ? err->message : "?"));
+    state_.store(static_cast<int>(ViewState::kFailed));
+    LogError(id_, what, err);
+  }
+
+  // Style loaded -> ready; loading failed before that -> failed. Later
+  // failures (a tile, a render error) only leave their message.
+  void OnEvents(GPtrArray* events) {
+    for (guint i = 0; i < events->len; ++i) {
+      const auto* e = static_cast<const MaplibreNativeFfiRuntimeEvent*>(g_ptr_array_index(events, i));
+      const auto type = maplibre_native_ffi_runtime_event_get_event_type(e);
+      const char* msg = maplibre_native_ffi_runtime_event_get_message(e);
+      if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_STYLE_LOADED) {
+        int expected = static_cast<int>(ViewState::kStarting);
+        state_.compare_exchange_strong(expected, static_cast<int>(ViewState::kReady));
+      } else if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_LOADING_FAILED ||
+                 type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_RENDER_ERROR) {
+        SetError(msg ? msg : "loading failed");
+        std::fprintf(stderr, "[maplibre_view] view %d: %s\n", id_, msg ? msg : "loading failed");
+        int expected = static_cast<int>(ViewState::kStarting);
+        state_.compare_exchange_strong(expected, static_cast<int>(ViewState::kFailed));
+      }
+    }
+  }
+
   void Run() {
     ctx_ = g_main_context_new();
     g_main_context_push_thread_default(ctx_);
@@ -200,18 +276,33 @@ class MapView {
     MaplibreNativeFfiRuntimeOptions* ropts = maplibre_native_ffi_runtime_options_new();
     runtime_ = maplibre_native_ffi_runtime_create(ropts, &err);
     g_object_unref(ropts);
-    if (!runtime_) return LogError(id_, "runtime", err);
+    if (!runtime_) return Fail("runtime", err);
+    MaplibreNativeFfiRuntimeEventHandler* handler = maplibre_native_ffi_runtime_event_handler_new();
+    maplibre_native_ffi_runtime_event_handler_set_callback(
+        handler,
+        [](GPtrArray* events, gpointer self) { static_cast<MapView*>(self)->OnEvents(events); },
+        this, nullptr);
+    maplibre_native_ffi_runtime_set_event_handler_async(runtime_, handler, nullptr, nullptr);
+    maplibre_native_ffi_runtime_event_handler_free(handler);
 
     MaplibreNativeFfiMapOptions* mopts = maplibre_native_ffi_map_options_new();
     MaplibreNativeFfiLogicalExtent ext{width_, height_, 1.0};
     maplibre_native_ffi_map_options_set_initial_extent(mopts, &ext);
     maplibre_native_ffi_map_options_set_map_mode(mopts, MAPLIBRE_NATIVE_FFI_MAP_MODE_CONTINUOUS);
+    maplibre_native_ffi_map_options_set_event_mask(
+        mopts, static_cast<MaplibreNativeFfiRuntimeEventFlag>(
+                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_STYLE_LOADED |
+                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_LOADING_FAILED |
+                   MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_RENDER_ERROR));
     map_ = maplibre_native_ffi_runtime_create_map(runtime_, mopts, &err);
     g_object_unref(mopts);
-    if (!map_) return LogError(id_, "map", err);
+    if (!map_) return Fail("map", err);
 
     if (mode_ == Mode::kEglImage) {
-      if (!AttachEglTextures()) return;
+      if (!AttachEglTextures()) {
+        if (state() != ViewState::kFailed) Fail("EGLImage setup", nullptr);
+        return;
+      }
       FinishSetup();
       return;
     }
@@ -233,7 +324,7 @@ class MapView {
     session_ = maplibre_native_ffi_map_attach_dma_buf_ring(map_, ring, nullptr, aopts, &err);
     g_object_unref(aopts);
     g_object_unref(ring);
-    if (!session_) return LogError(id_, "attach dma-buf ring", err);
+    if (!session_) return Fail("attach dma-buf ring", err);
     FinishSetup();
   }
 
@@ -286,28 +377,9 @@ class MapView {
         return false;
       }
     }
-    glGenTextures(kRingSize, textures_);
+    if (!CreateRing(width_, height_, textures_, images_)) return false;
     MaplibreNativeFfiOpenGlBorrowedTexture ring[kRingSize];
-    for (uint32_t i = 0; i < kRingSize; ++i) {
-      glBindTexture(GL_TEXTURE_2D, textures_[i]);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(width_),
-                   static_cast<GLsizei>(height_), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      const EGLint img_attrs[] = {EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_NONE};
-      images_[i] = create_image(egl_.display, own_ctx_, EGL_GL_TEXTURE_2D_KHR,
-                                reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(textures_[i])),
-                                img_attrs);
-      if (images_[i] == EGL_NO_IMAGE_KHR) {
-        std::fprintf(stderr, "[maplibre_view] view %d: eglCreateImageKHR %#x\n", id_, eglGetError());
-        return false;
-      }
-      ring[i].texture = textures_[i];
-    }
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glFinish();
+    for (uint32_t i = 0; i < kRingSize; ++i) ring[i].texture = textures_[i];
     eglMakeCurrent(egl_.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
     MaplibreNativeFfiEglContextDescriptor* egl = maplibre_native_ffi_egl_context_descriptor_new();
@@ -352,11 +424,132 @@ class MapView {
     maplibre_native_ffi_open_gl_context_descriptor_data_free(data);
     g_object_unref(egl);
     if (!session_) {
-      LogError(id_, "attach GL textures", err);
+      Fail("attach GL textures", err);
       return false;
     }
     ServiceDriver();
     return true;
+  }
+
+  // Creates kRingSize w x h RGBA textures and an EGLImage for each, with
+  // own_ctx_ current.
+  bool CreateRing(uint32_t w, uint32_t h, GLuint* textures, EGLImageKHR* images) {
+    auto create_image = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    glGenTextures(kRingSize, textures);
+    for (uint32_t i = 0; i < kRingSize; ++i) {
+      glBindTexture(GL_TEXTURE_2D, textures[i]);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w),
+                   static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      const EGLint img_attrs[] = {EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_NONE};
+      images[i] = create_image(egl_.display, own_ctx_, EGL_GL_TEXTURE_2D_KHR,
+                               reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(textures[i])),
+                               img_attrs);
+      if (images[i] == EGL_NO_IMAGE_KHR) {
+        std::fprintf(stderr, "[maplibre_view] view %d: eglCreateImageKHR %#x\n", id_, eglGetError());
+        return false;
+      }
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFinish();
+    return true;
+  }
+
+  // Makes own_ctx_ current for a moment, keeping whatever MapLibre had.
+  class OwnContext {
+   public:
+    explicit OwnContext(MapView* v)
+        : v_(v), display_(eglGetCurrentDisplay()), ctx_(eglGetCurrentContext()),
+          draw_(eglGetCurrentSurface(EGL_DRAW)), read_(eglGetCurrentSurface(EGL_READ)) {
+      ok_ = eglMakeCurrent(v->egl_.display, v->own_surface_, v->own_surface_, v->own_ctx_) == EGL_TRUE;
+    }
+    ~OwnContext() {
+      if (ctx_ != EGL_NO_CONTEXT) {
+        eglMakeCurrent(display_, draw_, read_, ctx_);
+      } else {
+        eglMakeCurrent(v_->egl_.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      }
+    }
+    OwnContext(const OwnContext&) = delete;
+    OwnContext& operator=(const OwnContext&) = delete;
+    bool ok() const { return ok_; }
+
+   private:
+    MapView* v_;
+    EGLDisplay display_;
+    EGLContext ctx_;
+    EGLSurface draw_;
+    EGLSurface read_;
+    bool ok_ = false;
+  };
+
+  void DestroyRing(GLuint* textures, EGLImageKHR* images) {
+    auto destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    for (uint32_t i = 0; i < kRingSize; ++i) {
+      if (images[i] != EGL_NO_IMAGE_KHR && destroy_image) destroy_image(egl_.display, images[i]);
+      images[i] = EGL_NO_IMAGE_KHR;
+    }
+    glDeleteTextures(kRingSize, textures);
+    for (uint32_t i = 0; i < kRingSize; ++i) textures[i] = 0;
+  }
+
+  // Mode::kEglImage resize: a new ring of the new size; the old one is freed
+  // once frames after it have been submitted (the shell may still show it).
+  void ResizeEglTextures(uint32_t w, uint32_t h) {
+    Retired old;
+    std::copy(std::begin(textures_), std::end(textures_), std::begin(old.textures));
+    std::copy(std::begin(images_), std::end(images_), std::begin(old.images));
+    {
+      OwnContext own(this);
+      if (!own.ok() || !CreateRing(w, h, textures_, images_)) {
+        std::fprintf(stderr, "[maplibre_view] view %d: resize: no new ring\n", id_);
+        return;
+      }
+    }
+    MaplibreNativeFfiOpenGlBorrowedTexture ring[kRingSize];
+    for (uint32_t i = 0; i < kRingSize; ++i) ring[i].texture = textures_[i];
+    MaplibreNativeFfiOpenGlBorrowedTextureReplacement* rep =
+        maplibre_native_ffi_open_gl_borrowed_texture_replacement_new();
+    MaplibreNativeFfiLogicalSize size{w, h};
+    maplibre_native_ffi_open_gl_borrowed_texture_replacement_set_logical_size(rep, &size);
+    maplibre_native_ffi_open_gl_borrowed_texture_replacement_set_physical_width(rep, w);
+    maplibre_native_ffi_open_gl_borrowed_texture_replacement_set_physical_height(rep, h);
+    maplibre_native_ffi_open_gl_borrowed_texture_replacement_set_textures(rep, ring, kRingSize);
+    maplibre_native_ffi_render_session_set_open_gl_borrowed_texture_target_async(
+        session_, rep, nullptr, nullptr);
+    g_object_unref(rep);
+    width_ = w;
+    height_ = h;
+    old.free_after = stats_.submitted.load() + kMaxHeld + 1;
+    retired_.push_back(old);
+  }
+
+  void FreeRetired(bool all) {
+    if (retired_.empty()) return;
+    const uint64_t submitted = stats_.submitted.load();
+    OwnContext own(this);
+    if (!own.ok()) return;
+    while (!retired_.empty() && (all || submitted >= retired_.front().free_after)) {
+      DestroyRing(retired_.front().textures, retired_.front().images);
+      retired_.pop_front();
+    }
+  }
+
+  void ReleaseHeld() {
+    for (Held& h : held_) {
+      if (h.release_fd >= 0) {
+        pollfd p{h.release_fd, POLLIN, 0};
+        ::poll(&p, 1, 100);
+        ::close(h.release_fd);
+      }
+      ReleaseFrame(h.frame);
+    }
+    held_.clear();
   }
 
   void ServiceDriver() {
@@ -405,7 +598,7 @@ class MapView {
       std::fprintf(stderr, "[maplibre_view] view %d: EGLImage frame %ux%u slot %u\n",
                    id_, w, h, slot);
     }
-    const int rc = ihs_pv_submit_layers(view_, &layer, 1, 0, &release);
+    const int rc = ihs_pv_submit_layers(view_, &layer, 1, ++sent_seq_, &release);
     if (rc != IHS_PV_OK) {
       if (stats_.submit_errors.fetch_add(1) == 0) {
         std::fprintf(stderr, "[maplibre_view] view %d: submit_layers failed %d\n", id_, rc);
@@ -418,8 +611,23 @@ class MapView {
     Hold(frame, release);
   }
 
+  // True while too many submitted frames wait for the display; then the
+  // redraw waits for OnPresented (or the timeout).
+  bool AheadOfDisplay() const {
+    return max_unpresented_ > 0 && presented_seen_.load() &&
+           sent_seq_ >= presented_seq_.load() + max_unpresented_;
+  }
+
   void OnRedraw() {
     if (!session_ || suspended_.load()) return;
+    if (AheadOfDisplay()) {
+      waiting_present_.store(true);
+      // presented may have come in between: then nobody posts for us.
+      if (AheadOfDisplay() || !waiting_present_.exchange(false)) {
+        ArmPresentTimeout();
+        return;
+      }
+    }
     const uint64_t now = NowNs();
     const uint64_t since_ms = (now - last_demand_ns_) / 1000000;
     if (since_ms < static_cast<uint64_t>(kMinFrameMs)) {
@@ -442,8 +650,29 @@ class MapView {
     Demand();
   }
 
+  void ArmPresentTimeout() {
+    if (present_timeout_ != nullptr) return;
+    present_timeout_ = g_timeout_source_new(kPresentTimeoutMs);
+    g_source_set_callback(
+        present_timeout_,
+        [](gpointer self) -> gboolean {
+          auto* v = static_cast<MapView*>(self);
+          g_source_unref(v->present_timeout_);
+          v->present_timeout_ = nullptr;
+          if (v->waiting_present_.exchange(false) && !v->suspended_.load()) v->Demand();
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+    g_source_attach(present_timeout_, ctx_);
+  }
+
   void Demand() {
     if (!session_) return;
+    if (present_timeout_ != nullptr) {
+      g_source_destroy(present_timeout_);
+      g_source_unref(present_timeout_);
+      present_timeout_ = nullptr;
+    }
     last_demand_ns_ = NowNs();
     MaplibreNativeFfiFrameDemand demand{static_cast<MaplibreNativeFfiFrameDemandFlag>(0),
                                         ++token_};
@@ -521,7 +750,19 @@ class MapView {
                    f.plane_count, f.plane_stride[0]);
     }
     int release = -1;
-    const int rc = ihs_pv_submit(view_, &f, -1, &release);
+    int rc;
+    if (ihs_pv_submit_layers != nullptr) {
+      // As ihs_pv_submit, but with a sequence number for presented.
+      IhsLayer layer{};
+      layer.struct_size = sizeof(layer);
+      layer.frame = &f;
+      layer.acquire_fence_fd = -1;
+      layer.layer_id = 0;
+      layer.opaque = 1;
+      rc = ihs_pv_submit_layers(view_, &layer, 1, ++sent_seq_, &release);
+    } else {
+      rc = ihs_pv_submit(view_, &f, -1, &release);
+    }
     if (rc != IHS_PV_OK) {
       if (stats_.submit_errors.fetch_add(1) == 0) {
         std::fprintf(stderr, "[maplibre_view] view %d: submit failed %d\n", id_, rc);
@@ -546,6 +787,7 @@ class MapView {
       }
       ReleaseFrame(h.frame);
     }
+    FreeRetired(false);
   }
 
   static void ReleaseFrame(MaplibreNativeFfiAcquiredFrame* frame) {
@@ -558,20 +800,14 @@ class MapView {
   }
 
   void Teardown() {
-    if (pacing_source_) {
-      g_source_destroy(pacing_source_);
-      g_source_unref(pacing_source_);
-      pacing_source_ = nullptr;
-    }
-    for (Held& h : held_) {
-      if (h.release_fd >= 0) {
-        pollfd p{h.release_fd, POLLIN, 0};
-        ::poll(&p, 1, 100);
-        ::close(h.release_fd);
+    for (GSource** src : {&pacing_source_, &present_timeout_}) {
+      if (*src) {
+        g_source_destroy(*src);
+        g_source_unref(*src);
+        *src = nullptr;
       }
-      ReleaseFrame(h.frame);
     }
-    held_.clear();
+    ReleaseHeld();
     // Dropping the last reference disposes each handle; the session first,
     // since it keeps the map, and the map keeps the runtime.
     if (session_) { g_object_unref(session_); session_ = nullptr; }
@@ -581,13 +817,9 @@ class MapView {
     if (frame_wake_) { g_object_unref(frame_wake_); frame_wake_ = nullptr; }
     if (driver_wake_) { g_object_unref(driver_wake_); driver_wake_ = nullptr; }
     if (own_ctx_ != EGL_NO_CONTEXT) {
-      auto destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
-          eglGetProcAddress("eglDestroyImageKHR"));
       if (eglMakeCurrent(egl_.display, own_surface_, own_surface_, own_ctx_)) {
-        for (uint32_t i = 0; i < kRingSize; ++i) {
-          if (images_[i] != EGL_NO_IMAGE_KHR && destroy_image) destroy_image(egl_.display, images_[i]);
-        }
-        glDeleteTextures(kRingSize, textures_);
+        DestroyRing(textures_, images_);
+        FreeRetired(true);
         eglMakeCurrent(egl_.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
       }
       if (own_surface_ != EGL_NO_SURFACE) eglDestroySurface(egl_.display, own_surface_);
@@ -602,10 +834,18 @@ class MapView {
     int release_fd;
   };
 
+  // A texture ring replaced by a resize, freed once frames after it went out.
+  struct Retired {
+    GLuint textures[kRingSize] = {};
+    EGLImageKHR images[kRingSize] = {EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR,
+                                     EGL_NO_IMAGE_KHR};
+    uint64_t free_after = 0;
+  };
+
   const int32_t id_;
   IhsPlatformView* const view_;
-  const uint32_t width_;
-  const uint32_t height_;
+  uint32_t width_;
+  uint32_t height_;
   const Config config_;
   const Mode mode_;
   const EglShare egl_;
@@ -632,6 +872,16 @@ class MapView {
   uint64_t last_demand_ns_ = 0;
   uint64_t token_ = 0;
   std::deque<Held> held_;
+  std::deque<Retired> retired_;
+  uint64_t max_unpresented_ = kMaxUnpresented;
+  uint64_t sent_seq_ = 0;  // view thread
+  std::atomic<uint64_t> presented_seq_{0};
+  std::atomic<bool> presented_seen_{false};
+  std::atomic<bool> waiting_present_{false};
+  GSource* present_timeout_ = nullptr;
+  std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
+  std::mutex error_mutex_;
+  std::string error_;
   std::atomic<bool> suspended_{false};
   bool format_logged_ = false;
   Stats stats_;
@@ -662,8 +912,15 @@ void OnSuspended(void* user_data, uint8_t suspended) {
   static_cast<MapView*>(user_data)->SetSuspended(suspended != 0);
 }
 
-void OnPresented(void* user_data, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t) {
-  static_cast<MapView*>(user_data)->OnPresented();
+void OnPresented(void* user_data, uint64_t seq, uint64_t, uint32_t, uint64_t, uint32_t) {
+  static_cast<MapView*>(user_data)->OnPresented(seq);
+}
+
+void OnResize(void* user_data, double width, double height) {
+  auto* v = static_cast<MapView*>(user_data);
+  const auto w = static_cast<uint32_t>(std::lround(std::max(1.0, width)));
+  const auto h = static_cast<uint32_t>(std::lround(std::max(1.0, height)));
+  v->Post([v, w, h] { v->Resize(w, h); });
 }
 
 int Factory(const IhsPvCreateInfo* info, void* /*factory_user_data*/,
@@ -726,10 +983,16 @@ int Factory(const IhsPvCreateInfo* info, void* /*factory_user_data*/,
   if (const char* t = std::getenv("MLV_TRANSFORM")) {  // NOLINT(concurrency-mt-unsafe)
     v->SetTransform(static_cast<uint32_t>(std::atoi(t)));
   }
+  // MLV_PACE=<n>: frames that may wait for the display; 0 demands on
+  // MapLibre's redraws only (~60/s cap).
+  if (const char* pace = std::getenv("MLV_PACE")) {  // NOLINT(concurrency-mt-unsafe)
+    v->SetMaxUnpresented(std::strtoull(pace, nullptr, 10));
+  }
   out_callbacks->struct_size = sizeof(*out_callbacks);
   out_callbacks->dispose = &OnDispose;
   out_callbacks->set_suspended = &OnSuspended;
   out_callbacks->presented = &OnPresented;
+  out_callbacks->resize = &OnResize;
   *out_user_data = v;
   {
     std::scoped_lock const lock(g_views_mutex);
@@ -786,6 +1049,23 @@ __attribute__((visibility("default"))) int mlv_stats(int32_t id, uint64_t* out) 
     out[2] = v->stats().presented.load();
     out[3] = v->stats().submit_errors.load();
   });
+}
+
+// State: 0 starting, 1 style loaded, 2 failed; -1 if the view does not
+// exist. The last error message (also after a later, non-fatal one) goes to
+// @buf, NUL-terminated and cut to @buf_len.
+__attribute__((visibility("default"))) int mlv_state(int32_t id, char* buf, int32_t buf_len) {
+  int state = -1;
+  mlv::WithView(id, [&](mlv::MapView* v) {
+    state = static_cast<int>(v->state());
+    if (buf != nullptr && buf_len > 0) {
+      const std::string err = v->error();
+      const size_t n = std::min(err.size(), static_cast<size_t>(buf_len - 1));
+      std::memcpy(buf, err.data(), n);
+      buf[n] = '\0';
+    }
+  });
+  return state;
 }
 
 }  // extern "C"

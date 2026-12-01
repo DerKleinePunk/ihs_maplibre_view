@@ -21,8 +21,13 @@ The plugin picks the path itself (`ChooseMode` in [native/src/view_config.h](nat
 | **EGLImage** (default) | the shell samples image layers (`IHS_PV_KIND_TEXTURE_EGL_IMAGE`, ABI 1.16) | MapLibre renders into a ring of GL textures in a context shared with the shell; each frame goes over as an EGLImage layer (`ihs_pv_submit_layers`). Works with and without gbm, e.g. drm-kms-egl on a Pi and wayland-egl under WSLg. |
 | **dma-buf** | a gbm device (drm-kms-egl), or `MLV_MODE=dmabuf` | MapLibre renders into a ring of dma-bufs it allocates (ARGB8888, linear); each frame goes to `ihs_pv_submit`, which scans it out on a KMS plane or draws it as a texture. |
 
-Without either the view reports `IHS_PV_ERR_UNSUPPORTED`; the host app should then fall back to
-another map.
+Without either the view reports `IHS_PV_ERR_UNSUPPORTED`; the widget then shows `unavailable` and
+calls `onError`, so the host app can fall back to another map. The same happens when MapLibre
+cannot load the style.
+
+Frames are paced on the shell's `presented` callback: a redraw waits while two submitted frames
+have not reached the screen yet (at most 100 ms). A layout change resizes the map
+(`IhsPvCallbacks.resize`, new texture ring or `resize` of the dma-buf ring).
 
 ## Measured
 
@@ -77,19 +82,21 @@ MaplibreView(
   longitude: 8.6821,
   zoom: 14,
   onCreated: (viewId) => api.camera(viewId, latitude: 50.11, longitude: 8.70, durationMs: 1000),
+  onError: (message) => showOtherMap(message),   // view refused or style failed
 )
 ```
 
 [example/](example/lib/main.dart) is a full-screen map with gestures, zoom buttons, a test drive
-(`MLV_AUTODRIVE=1`) and a frame counter.
+(`MLV_AUTODRIVE=1`), a resize test (`MLV_RESIZE_TEST=<n>` toggles the map between full and 60 %
+width n times) and a frame counter with the view's status.
 
 Environment of the native plugin: `MLV_MODE=egl|dmabuf` forces a path, `MLV_STYLE` overrides the
 style URL, `MLV_TRANSFORM` the layer transform of the EGLImage path.
 
 ## Status
 
-Pre-1.0, made for CarNine. What is still missing: pacing frames on the shell's `presented`
-callback, `resize`, keeping the map alive across view re-creation, a projection API for markers.
+Pre-1.0, made for CarNine. What is still missing: keeping the map alive across view
+re-creation, a projection API for markers.
 
 ## License
 

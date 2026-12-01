@@ -45,6 +45,10 @@ class _ExamplePageState extends State<ExamplePage> {
   Timer? timer;
   ViewStats? last;
   String line = 'waiting for the map';
+  String? failure;
+
+  /// Map at 60 % width instead of full screen (tests resize).
+  bool narrow = false;
 
   @override
   void initState() {
@@ -55,6 +59,18 @@ class _ExamplePageState extends State<ExamplePage> {
         for (var i = 0; i < 2; i++) {
           await drive();
         }
+      });
+    }
+    // MLV_RESIZE_TEST=n: switch between full and 60 % width n times, 2 s apart.
+    final toggles = int.tryParse(Platform.environment['MLV_RESIZE_TEST'] ?? '');
+    if (toggles != null) {
+      Future<void>.delayed(const Duration(seconds: 6), () async {
+        for (var i = 0; i < toggles && mounted; i++) {
+          setState(() => narrow = !narrow);
+          stderr.writeln('[example] resize ${narrow ? 'narrow' : 'full'}');
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+        stderr.writeln('[example] resize test done');
       });
     }
   }
@@ -86,7 +102,8 @@ class _ExamplePageState extends State<ExamplePage> {
     final text =
         'handed over ${s.submitted - p.submitted}/s  '
         'shown ${s.presented - p.presented}/s  '
-        'errors ${s.submitErrors}  RSS ${rssMb()} MB';
+        'errors ${s.submitErrors}  RSS ${rssMb()} MB  '
+        '${api.status(id) ?? '-'}';
     stderr.writeln('[example] $text');
     setState(() => line = text);
   }
@@ -132,7 +149,11 @@ class _ExamplePageState extends State<ExamplePage> {
     return Scaffold(
       body: Stack(
         children: [
-          Positioned.fill(
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            right: narrow ? MediaQuery.sizeOf(context).width * 0.4 : 0,
             child: MaplibreView(
               styleUrl: Platform.environment['MLV_STYLE'] ?? defaultStyle,
               latitude: 50.1109,
@@ -140,8 +161,12 @@ class _ExamplePageState extends State<ExamplePage> {
               zoom: 14,
               api: api,
               onCreated: (id) => setState(() => viewId = id),
-              unavailable: const Center(
-                child: Text('libmaplibre_view.so not loaded'),
+              onError: (message) {
+                stderr.writeln('[example] map failed: $message');
+                setState(() => failure = message);
+              },
+              unavailable: Center(
+                child: Text(failure ?? 'libmaplibre_view.so not loaded'),
               ),
             ),
           ),
@@ -176,6 +201,12 @@ class _ExamplePageState extends State<ExamplePage> {
                   heroTag: 'drive',
                   onPressed: drive,
                   child: const Icon(Icons.directions_car),
+                ),
+                const SizedBox(height: 8),
+                FloatingActionButton.small(
+                  heroTag: 'narrow',
+                  onPressed: () => setState(() => narrow = !narrow),
+                  child: const Icon(Icons.width_normal),
                 ),
               ],
             ),
