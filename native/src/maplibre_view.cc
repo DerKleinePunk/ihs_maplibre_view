@@ -623,7 +623,9 @@ class MapView {
     if (!session_) return;
     GError* err = nullptr;
     if (!maplibre_native_ffi_render_session_service_driver_work(session_, &err) && err) {
-      if (driver_errors_++ == 0) LogError(id_, "service driver work", err);
+      // After a release the session refuses further work: that is the end.
+      if (torn_down_.load()) g_error_free(err);
+      else if (driver_errors_++ == 0) LogError(id_, "service driver work", err);
       else g_error_free(err);
     }
   }
@@ -690,7 +692,7 @@ class MapView {
   }
 
   void OnRedraw() {
-    if (!session_ || suspended_.load()) return;
+    if (!session_ || suspended_.load() || torn_down_.load()) return;
     if (AheadOfDisplay()) {
       waiting_present_.store(true);
       // presented may have come in between: then nobody posts for us.
@@ -771,7 +773,7 @@ class MapView {
   }
 
   void Demand() {
-    if (!session_) return;
+    if (!session_ || torn_down_.load()) return;
     if (present_timeout_ != nullptr) {
       g_source_destroy(present_timeout_);
       g_source_unref(present_timeout_);
@@ -907,8 +909,12 @@ class MapView {
     g_object_unref(frame);
   }
 
+  // Ends everything in order, as maplibre-native-ffi wants it: session
+  // released (driver work keeps being serviced), then the map, then the
+  // runtime, each finished on this thread's loop; then the GL objects and
+  // the loop. A 3 s guard drops what is left if a release never finishes.
   void Teardown() {
-    torn_down_.store(true);
+    if (torn_down_.exchange(true)) return;
     CancelKeepTimeout();
     for (GSource** src : {&pacing_source_, &present_timeout_}) {
       if (*src) {
@@ -918,14 +924,91 @@ class MapView {
       }
     }
     ReleaseHeld();
-    // Dropping the last reference disposes each handle; the session first,
-    // since it keeps the map, and the map keeps the runtime.
+    view_ = nullptr;
+    GSource* guard = g_timeout_source_new(3000);
+    g_source_set_callback(
+        guard,
+        [](gpointer self) -> gboolean {
+          auto* v = static_cast<MapView*>(self);
+          std::fprintf(stderr, "[maplibre_view] view %d: teardown timed out\n", v->id_);
+          v->FinishTeardown();
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+    g_source_attach(guard, ctx_);
+    teardown_guard_ = guard;
+    ReleaseSession();
+  }
+
+  void ReleaseSession() {
+    if (session_ == nullptr) return ReleaseMap();
+    maplibre_native_ffi_render_session_release_async(
+        session_,
+        [](GObject* obj, GAsyncResult* res, gpointer self) {
+          auto* v = static_cast<MapView*>(self);
+          GError* err = nullptr;
+          if (!maplibre_native_ffi_render_session_release_finish(
+                  MAPLIBRE_NATIVE_FFI_RENDER_SESSION(obj), res, &err)) {
+            LogError(v->id_, "release session", err);
+          }
+          if (v->session_) { g_object_unref(v->session_); v->session_ = nullptr; }
+          v->ReleaseMap();
+        },
+        this);
+    ServiceDriver();
+  }
+
+  void ReleaseMap() {
+    if (map_ == nullptr) return ReleaseRuntime();
+    maplibre_native_ffi_map_release_async(
+        map_,
+        [](GObject* obj, GAsyncResult* res, gpointer self) {
+          auto* v = static_cast<MapView*>(self);
+          GError* err = nullptr;
+          if (!maplibre_native_ffi_map_release_finish(MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err)) {
+            LogError(v->id_, "release map", err);
+          }
+          if (v->map_) { g_object_unref(v->map_); v->map_ = nullptr; }
+          v->ReleaseRuntime();
+        },
+        this);
+  }
+
+  void ReleaseRuntime() {
+    if (runtime_ == nullptr) return FinishTeardown();
+    maplibre_native_ffi_runtime_release_async(
+        runtime_,
+        [](GObject* obj, GAsyncResult* res, gpointer self) {
+          auto* v = static_cast<MapView*>(self);
+          GError* err = nullptr;
+          if (!maplibre_native_ffi_runtime_release_finish(MAPLIBRE_NATIVE_FFI_RUNTIME(obj), res,
+                                                          &err)) {
+            LogError(v->id_, "release runtime", err);
+          }
+          if (v->runtime_) { g_object_unref(v->runtime_); v->runtime_ = nullptr; }
+          v->FinishTeardown();
+        },
+        this);
+  }
+
+  void FinishTeardown() {
+    if (finished_) return;
+    finished_ = true;
+    if (teardown_guard_) {
+      g_source_destroy(teardown_guard_);
+      g_source_unref(teardown_guard_);
+      teardown_guard_ = nullptr;
+    }
+    // Whatever a timed-out release left: dispose in the background.
     if (session_) { g_object_unref(session_); session_ = nullptr; }
     if (map_) { g_object_unref(map_); map_ = nullptr; }
     if (runtime_) { g_object_unref(runtime_); runtime_ = nullptr; }
-    if (redraw_wake_) { g_object_unref(redraw_wake_); redraw_wake_ = nullptr; }
-    if (frame_wake_) { g_object_unref(frame_wake_); frame_wake_ = nullptr; }
-    if (driver_wake_) { g_object_unref(driver_wake_); driver_wake_ = nullptr; }
+    for (MaplibreNativeFfiWake** w : {&redraw_wake_, &frame_wake_, &driver_wake_}) {
+      if (*w) {
+        maplibre_native_ffi_wake_free(*w);
+        *w = nullptr;
+      }
+    }
     if (own_ctx_ != EGL_NO_CONTEXT) {
       if (eglMakeCurrent(egl_.display, own_surface_, own_surface_, own_ctx_)) {
         DestroyRing(textures_, images_);
@@ -992,6 +1075,8 @@ class MapView {
   GSource* keep_timeout_ = nullptr;
   std::function<void(MapView*)> on_expired_;
   std::atomic<bool> torn_down_{false};
+  bool finished_ = false;
+  GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
   std::mutex error_mutex_;
   std::string error_;
