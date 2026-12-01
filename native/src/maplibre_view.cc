@@ -136,6 +136,9 @@ class MapView {
   // Platform thread; returns once nothing touches the old view any more.
   void Park(std::function<void(MapView*)> on_expired) {
     RunSync([this, on_expired = std::move(on_expired)] {
+      // No GL work while parked: the shell may be shutting down and taking
+      // its EGL display (our share group) with it.
+      parked_ = true;
       view_ = nullptr;
       suspended_.store(true);
       ReleaseHeld();
@@ -150,6 +153,7 @@ class MapView {
   void Adopt(int32_t id, IhsPlatformView* view, uint32_t w, uint32_t h, const Config& config) {
     RunSync([=] {
       CancelKeepTimeout();
+      parked_ = false;
       id_ = id;
       view_ = view;
       if (!config.style.empty() && config.style != config_.style) {
@@ -162,6 +166,8 @@ class MapView {
       format_logged_ = false;
       std::fprintf(stderr, "[maplibre_view] view %d: took over parked map '%s' (%ux%u)\n", id_,
                    config_.key.c_str(), width_, height_);
+      ServiceDriver();
+      OnFrame();
       Demand();
     });
   }
@@ -693,7 +699,7 @@ class MapView {
   }
 
   void ServiceDriver() {
-    if (!session_) return;
+    if (!session_ || (parked_ && !torn_down_.load())) return;
     GError* err = nullptr;
     if (!maplibre_native_ffi_render_session_service_driver_work(session_, &err) && err) {
       // After a release the session refuses further work: that is the end.
@@ -864,7 +870,7 @@ class MapView {
   }
 
   void OnFrame() {
-    if (!session_) return;
+    if (!session_ || parked_) return;  // picked up again on Adopt
     GError* err = nullptr;
     if (GPtrArray* results = maplibre_native_ffi_render_session_drain_frame_results(session_, &err)) {
       g_ptr_array_unref(results);
@@ -1149,6 +1155,7 @@ class MapView {
   std::function<void(MapView*)> on_expired_;
   std::atomic<bool> torn_down_{false};
   bool finished_ = false;
+  bool parked_ = false;  // view thread
   bool style_loaded_ = false;
   std::mutex camera_mutex_;
   std::array<double, 5> camera_{};
