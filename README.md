@@ -25,7 +25,7 @@ Without either the view reports `IHS_PV_ERR_UNSUPPORTED`; the widget then shows 
 calls `onError`, so the host app can fall back to another map. The same happens when MapLibre
 cannot load the style.
 
-Frames are paced on the shell's `presented` callback: a redraw waits while two submitted frames
+Frames are paced on the shell's `presented` callback: a redraw waits while three submitted frames
 have not reached the screen yet (at most 100 ms). A layout change resizes the map
 (`IhsPvCallbacks.resize`, new texture ring or `resize` of the dma-buf ring).
 
@@ -91,7 +91,8 @@ MaplibreView(
 width n times) and a frame counter with the view's status.
 
 Environment of the native plugin: `MLV_MODE=egl|dmabuf` forces a path, `MLV_STYLE` overrides the
-style URL, `MLV_TRANSFORM` the layer transform of the EGLImage path.
+style URL, `MLV_TRANSFORM` the layer transform of the EGLImage path, `MLV_PACE=<n>` how many frames may
+wait for the display (0: no waiting).
 
 ## Status
 
