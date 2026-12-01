@@ -1,0 +1,75 @@
+// Tests for view_config.h (no device, no shell needed).
+
+#include "view_config.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool ok, const char* what) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++g_failures;
+  }
+}
+
+mlv::Backend B(bool gbm, bool egl_images, bool submit_layers) {
+  mlv::Backend b;
+  b.has_gbm = gbm;
+  b.samples_egl_images = egl_images;
+  b.has_submit_layers = submit_layers;
+  return b;
+}
+
+void TestChooseMode() {
+  using mlv::ChooseMode;
+  using mlv::Mode;
+  // drm-kms-egl on the Pi: both paths, EGLImage is the default.
+  Check(ChooseMode(B(true, true, true), nullptr) == Mode::kEglImage, "pi default");
+  Check(ChooseMode(B(true, true, true), "dmabuf") == Mode::kDmaBuf, "pi forced dmabuf");
+  Check(ChooseMode(B(true, true, true), "egl") == Mode::kEglImage, "pi forced egl");
+  // wayland-egl under WSLg: no gbm, image layers only.
+  Check(ChooseMode(B(false, true, true), nullptr) == Mode::kEglImage, "wsl default");
+  Check(!ChooseMode(B(false, true, true), "dmabuf"), "wsl forced dmabuf unsupported");
+  // Older shell without image layers or without ihs_pv_submit_layers.
+  Check(ChooseMode(B(true, false, true), nullptr) == Mode::kDmaBuf, "old shell dmabuf");
+  Check(ChooseMode(B(true, true, false), nullptr) == Mode::kDmaBuf, "no submit_layers");
+  Check(!ChooseMode(B(true, false, false), "egl"), "forced egl unsupported");
+  // Nothing at all: the view is unsupported, Dart falls back to flutter_map.
+  Check(!ChooseMode(B(false, false, false), nullptr), "nothing");
+  Check(!ChooseMode(B(false, true, false), nullptr), "image layers without submit_layers");
+  // Unknown values of MLV_MODE behave like no value.
+  Check(ChooseMode(B(true, true, true), "vulkan") == Mode::kEglImage, "unknown force");
+  Check(std::strcmp(mlv::ModeName(Mode::kDmaBuf), "dma-buf") == 0, "name");
+}
+
+void TestParseConfig() {
+  const char text[] =
+      "style=file:///home/pi/nav.json\nlat=50.1109\r\nlon=8.6821\n"
+      "zoom=14\nunknown=1\nno equals sign\n";
+  const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+  Check(c.style == "file:///home/pi/nav.json", "style");
+  Check(std::fabs(c.lat - 50.1109) < 1e-9, "lat with CRLF");
+  Check(std::fabs(c.lon - 8.6821) < 1e-9, "lon");
+  Check(c.zoom == 14, "zoom");
+
+  const auto empty = mlv::ParseConfig(nullptr, 5);
+  Check(empty.style.empty() && empty.zoom == 1, "null params");
+
+  const char last[] = "zoom=3";  // no trailing newline
+  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(last), 6).zoom == 3, "last line");
+  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>("style="), 6).style.empty(), "empty value");
+}
+
+}  // namespace
+
+int main() {
+  TestChooseMode();
+  TestParseConfig();
+  if (g_failures == 0) std::printf("view_config_test: ok\n");
+  return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,15 @@
+# Build output
+build/
+build-*/
+native/build*/
+# MapLibre packages from tools/fetch_maplibre.sh (not committed)
+third_party/maplibre/
+# Dart / Flutter
+.dart_tool/
+.packages
+.flutter-plugins*
+pubspec.lock
+pubspec_overrides.yaml
+*.iml
+.idea/
+.vscode/
