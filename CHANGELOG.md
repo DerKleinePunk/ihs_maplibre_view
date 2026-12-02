@@ -1,0 +1,19 @@
+# Changelog
+
+## 0.1.0
+
+First release. MapLibre Native (maplibre-native-ffi v0.202611.0) as an
+ivi-homescreen platform view (`ihs_pv`), tested on a Raspberry Pi 4
+(drm-kms-egl) and under WSLg (wayland-egl).
+
+- `MaplibreView` widget: style JSON or URL, camera, padded camera,
+  GeoJSON sources, style images, pan and pinch gestures, camera readback.
+- Frames as EGLImage (default) or dma-buf, paced on the shell's presented
+  frames (`MLV_PACE`), resized with the layout.
+- Error state and fallback (`onError`) when the library is missing, the shell
+  refuses the view or the style fails to load.
+- `mapKey`: the map survives re-creation of the widget (parked for
+  `keep_ms`), with style, tiles and camera; ordered teardown, no GL work
+  while parked.
+- Static analysis and tests in CI: clang-format, clang-tidy, cppcheck,
+  `-Werror`, AddressSanitizer and UBSan on the native tests, CodeQL.
