@@ -1,0 +1,48 @@
+# CodeQL for the native code (plugin and tests) and the Dart-free parts.
+# The C++ is compiled by tools/analyze.sh build, which CodeQL traces.
+name: CodeQL
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+
+env:
+  IHS_REPO: https://github.com/toyota-connected/ivi-homescreen.git
+  IHS_COMMIT: 92c2353af8f3d8975d85f53497e795738586258c
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglib2.0-dev libegl-dev libgles-dev
+
+      - name: ivi-homescreen and MapLibre headers
+        run: |
+          tools/fetch_ihs_headers.sh "$RUNNER_TEMP/ivi-homescreen"
+          tools/fetch_maplibre.sh x64
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build
+        env:
+          IHS_SOURCE_DIR: ${{ runner.temp }}/ivi-homescreen
+          REQUIRE_PLUGIN: 1
+        run: tools/analyze.sh build
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:c-cpp

@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <random>
 
 namespace {
 
@@ -29,21 +31,30 @@ void TestChooseMode() {
   using mlv::ChooseMode;
   using mlv::Mode;
   // drm-kms-egl on the Pi: both paths, EGLImage is the default.
-  Check(ChooseMode(B(true, true, true), nullptr) == Mode::kEglImage, "pi default");
-  Check(ChooseMode(B(true, true, true), "dmabuf") == Mode::kDmaBuf, "pi forced dmabuf");
-  Check(ChooseMode(B(true, true, true), "egl") == Mode::kEglImage, "pi forced egl");
+  Check(ChooseMode(B(true, true, true), nullptr) == Mode::kEglImage,
+        "pi default");
+  Check(ChooseMode(B(true, true, true), "dmabuf") == Mode::kDmaBuf,
+        "pi forced dmabuf");
+  Check(ChooseMode(B(true, true, true), "egl") == Mode::kEglImage,
+        "pi forced egl");
   // wayland-egl under WSLg: no gbm, image layers only.
-  Check(ChooseMode(B(false, true, true), nullptr) == Mode::kEglImage, "wsl default");
-  Check(!ChooseMode(B(false, true, true), "dmabuf"), "wsl forced dmabuf unsupported");
+  Check(ChooseMode(B(false, true, true), nullptr) == Mode::kEglImage,
+        "wsl default");
+  Check(!ChooseMode(B(false, true, true), "dmabuf"),
+        "wsl forced dmabuf unsupported");
   // Older shell without image layers or without ihs_pv_submit_layers.
-  Check(ChooseMode(B(true, false, true), nullptr) == Mode::kDmaBuf, "old shell dmabuf");
-  Check(ChooseMode(B(true, true, false), nullptr) == Mode::kDmaBuf, "no submit_layers");
+  Check(ChooseMode(B(true, false, true), nullptr) == Mode::kDmaBuf,
+        "old shell dmabuf");
+  Check(ChooseMode(B(true, true, false), nullptr) == Mode::kDmaBuf,
+        "no submit_layers");
   Check(!ChooseMode(B(true, false, false), "egl"), "forced egl unsupported");
   // Nothing at all: the view is unsupported, Dart falls back to flutter_map.
   Check(!ChooseMode(B(false, false, false), nullptr), "nothing");
-  Check(!ChooseMode(B(false, true, false), nullptr), "image layers without submit_layers");
+  Check(!ChooseMode(B(false, true, false), nullptr),
+        "image layers without submit_layers");
   // Unknown values of MLV_MODE behave like no value.
-  Check(ChooseMode(B(true, true, true), "vulkan") == Mode::kEglImage, "unknown force");
+  Check(ChooseMode(B(true, true, true), "vulkan") == Mode::kEglImage,
+        "unknown force");
   Check(std::strcmp(mlv::ModeName(Mode::kDmaBuf), "dma-buf") == 0, "name");
 }
 
@@ -51,7 +62,8 @@ void TestParseConfig() {
   const char text[] =
       "style=file:///home/pi/nav.json\nlat=50.1109\r\nlon=8.6821\n"
       "zoom=14\nunknown=1\nno equals sign\n";
-  const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+  const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text),
+                                  std::strlen(text));
   Check(c.style == "file:///home/pi/nav.json", "style");
   Check(std::fabs(c.lat - 50.1109) < 1e-9, "lat with CRLF");
   Check(std::fabs(c.lon - 8.6821) < 1e-9, "lon");
@@ -61,8 +73,39 @@ void TestParseConfig() {
   Check(empty.style.empty() && empty.zoom == 1, "null params");
 
   const char last[] = "zoom=3";  // no trailing newline
-  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(last), 6).zoom == 3, "last line");
-  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>("style="), 6).style.empty(), "empty value");
+  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(last), 6).zoom == 3,
+        "last line");
+  Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>("style="), 6)
+            .style.empty(),
+        "empty value");
+}
+
+// Random creation params in buffers of exactly their size: under
+// AddressSanitizer (-DMLV_SANITIZE=ON) any read past the end fails the run.
+void TestParseConfigRandom() {
+  static const char kAlphabet[] =
+      "style=lat=lon=zoom=key=keep_ms=\n\r\n=-.0123456789e+nanif";
+  // Fixed seed on purpose: the same inputs every run, so a failure repeats.
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp,bugprone-random-generator-seed)
+  std::mt19937 rng(20261202);
+  std::uniform_int_distribution<size_t> len(0, 96);
+  std::uniform_int_distribution<size_t> pick(0, sizeof(kAlphabet) - 1);
+  std::uniform_int_distribution<int> raw(0, 255);
+  bool keep_ok = true;
+  for (int i = 0; i < 20000; ++i) {
+    const size_t n = len(rng);
+    const auto buf = std::make_unique<uint8_t[]>(n);
+    for (size_t j = 0; j < n; ++j) {
+      // Mostly the parser's own characters, sometimes any byte (also 0).
+      buf[j] = (i % 4 == 0) ? static_cast<uint8_t>(raw(rng))
+                            : static_cast<uint8_t>(kAlphabet[pick(rng)]);
+    }
+    const auto c = mlv::ParseConfig(buf.get(), n);
+    keep_ok = keep_ok && c.keep_ms >= 0;
+  }
+  Check(keep_ok, "random params: keep_ms never negative");
+  // A size without data must not be read.
+  Check(mlv::ParseConfig(nullptr, 64).style.empty(), "null data, size 64");
 }
 
 }  // namespace
@@ -70,15 +113,21 @@ void TestParseConfig() {
 int main() {
   TestChooseMode();
   TestParseConfig();
+  TestParseConfigRandom();
   {
     const char* text = "key=nav\nkeep_ms=5000\n";
-    const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+    const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text),
+                                    std::strlen(text));
     Check(c.key == "nav" && c.keep_ms == 5000, "key and keep_ms");
     const char* neg = "keep_ms=-3";
-    Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(neg), std::strlen(neg)).keep_ms == 0,
+    Check(mlv::ParseConfig(reinterpret_cast<const uint8_t*>(neg),
+                           std::strlen(neg))
+                  .keep_ms == 0,
           "negative keep_ms");
     Check(mlv::ParseConfig(nullptr, 0).key.empty(), "no key by default");
   }
-  if (g_failures == 0) std::printf("view_config_test: ok\n");
+  if (g_failures == 0) {
+    std::printf("view_config_test: ok\n");
+  }
   return g_failures == 0 ? 0 : 1;
 }

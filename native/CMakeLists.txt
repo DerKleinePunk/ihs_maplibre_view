@@ -5,6 +5,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra)
 
+# AddressSanitizer and UndefinedBehaviorSanitizer for the native tests (CI):
+#   cmake -S native -B build/asan -DMLV_SANITIZE=ON
+option(MLV_SANITIZE "Build with -fsanitize=address,undefined" OFF)
+if (MLV_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                      -fno-sanitize-recover=all -g)
+  add_link_options(-fsanitize=address,undefined)
+endif ()
+
 # Device-free helpers (view_config.h), tested on the development machine and
 # on the Pi.
 include(CTest)

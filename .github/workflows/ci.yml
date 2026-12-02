@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The ivi-homescreen whose headers the plugin is built against (the one in
+# the CarNine package). Only shared/include is fetched.
+env:
+  IHS_REPO: https://github.com/toyota-connected/ivi-homescreen.git
+  IHS_COMMIT: 92c2353af8f3d8975d85f53497e795738586258c
+
+jobs:
+  analyze-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same Flutter as the Pi build (emb workspace).
+      - name: Flutter 3.47.5
+        run: |
+          git clone --depth 1 --branch 3.47.5 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Libraries and analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglib2.0-dev libegl-dev libgles-dev
+          pipx install clang-tidy==22.1.8
+          pipx install clang-format==23.1.2
+          pipx install cppcheck==1.5.1
+
+      - name: ivi-homescreen headers
+        run: tools/fetch_ihs_headers.sh "$RUNNER_TEMP/ivi-homescreen"
+
+      - name: MapLibre headers (pinned, SHA-256 checked)
+        run: tools/fetch_maplibre.sh x64
+
+      - name: Analyze and test
+        env:
+          IHS_SOURCE_DIR: ${{ runner.temp }}/ivi-homescreen
+          REQUIRE_PLUGIN: 1
+        run: tools/analyze.sh

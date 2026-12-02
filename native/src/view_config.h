@@ -3,9 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -24,9 +24,9 @@ enum class Mode {
 };
 
 struct Backend {
-  bool has_gbm = false;            // IhsEglContext::gbm_device != NULL
-  bool samples_egl_images = false; // IHS_PV_KIND_TEXTURE_EGL_IMAGE offered
-  bool has_submit_layers = false;  // ihs_pv_submit_layers resolved
+  bool has_gbm = false;             // IhsEglContext::gbm_device != NULL
+  bool samples_egl_images = false;  // IHS_PV_KIND_TEXTURE_EGL_IMAGE offered
+  bool has_submit_layers = false;   // ihs_pv_submit_layers resolved
 };
 
 // Picks the output path: EGLImage where the shell can show it (the default,
@@ -37,15 +37,19 @@ struct Backend {
 inline std::optional<Mode> ChooseMode(const Backend& b, const char* force) {
   const bool egl = b.samples_egl_images && b.has_submit_layers;
   const bool dmabuf = b.has_gbm;
-  const std::string f = force ? force : "";
+  const std::string f = (force != nullptr) ? force : "";
   if (f == "dmabuf") {
     return dmabuf ? std::optional<Mode>(Mode::kDmaBuf) : std::nullopt;
   }
   if (f == "egl") {
     return egl ? std::optional<Mode>(Mode::kEglImage) : std::nullopt;
   }
-  if (egl) return Mode::kEglImage;
-  if (dmabuf) return Mode::kDmaBuf;
+  if (egl) {
+    return Mode::kEglImage;
+  }
+  if (dmabuf) {
+    return Mode::kDmaBuf;
+  }
   return std::nullopt;
 }
 
@@ -73,20 +77,33 @@ inline Config ParseConfig(const uint8_t* data, size_t size) {
   size_t pos = 0;
   while (pos < text.size()) {
     size_t end = text.find('\n', pos);
-    if (end == std::string::npos) end = text.size();
+    if (end == std::string::npos) {
+      end = text.size();
+    }
     std::string line = text.substr(pos, end - pos);
     pos = end + 1;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
     const size_t eq = line.find('=');
-    if (eq == std::string::npos) continue;
+    if (eq == std::string::npos) {
+      continue;
+    }
     const std::string k = line.substr(0, eq);
     const std::string v = line.substr(eq + 1);
-    if (k == "style") c.style = v;
-    else if (k == "lat") c.lat = std::strtod(v.c_str(), nullptr);
-    else if (k == "lon") c.lon = std::strtod(v.c_str(), nullptr);
-    else if (k == "zoom") c.zoom = std::strtod(v.c_str(), nullptr);
-    else if (k == "key") c.key = v;
-    else if (k == "keep_ms") c.keep_ms = std::max(0L, std::strtol(v.c_str(), nullptr, 10));
+    if (k == "style") {
+      c.style = v;
+    } else if (k == "lat") {
+      c.lat = std::strtod(v.c_str(), nullptr);
+    } else if (k == "lon") {
+      c.lon = std::strtod(v.c_str(), nullptr);
+    } else if (k == "zoom") {
+      c.zoom = std::strtod(v.c_str(), nullptr);
+    } else if (k == "key") {
+      c.key = v;
+    } else if (k == "keep_ms") {
+      c.keep_ms = std::max(0L, std::strtol(v.c_str(), nullptr, 10));
+    }
   }
   return c;
 }

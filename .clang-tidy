@@ -1,0 +1,35 @@
+# Static analysis for native/ (run: tools/analyze.sh, see README).
+# Same rules as video_grabber. The plugin talks to C APIs (ivi-homescreen,
+# EGL/GLES, GLib, maplibre-native-ffi); the rules that only flag that style
+# are disabled on purpose. optin.performance.Padding: one MapView per map,
+# reordering its members for a few bytes would only hurt readability.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -clang-analyzer-optin.performance.Padding,
+  -bugprone-throwing-static-initialization,
+  -cert-err58-cpp,
+  -cert-err33-c,
+  -misc-include-cleaner,
+  -misc-non-private-member-variables-in-classes,
+  -misc-use-anonymous-namespace,
+  -modernize-avoid-c-arrays,
+  -modernize-use-trailing-return-type,
+  -performance-enum-size,
+  -portability-avoid-pragma-once,
+  -readability-function-cognitive-complexity,
+  -readability-identifier-length,
+  -readability-magic-numbers,
+  -readability-math-missing-parentheses,
+  -readability-uppercase-literal-suffix
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'native/(src|test|tools)/.*'

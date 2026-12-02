@@ -71,6 +71,36 @@ into the `lib/` directory of the app bundle (`cmake --install` does that).
 For WSLg the shell needs platform views: build it with `-D BUILD_COMPOSITOR=ON`, e.g.
 `emb cross . --build --backend wayland-egl --app <app> --mode release -D BUILD_COMPOSITOR=ON`.
 
+## Static analysis and tests
+
+`tools/analyze.sh` runs what CI runs (`.github/workflows/ci.yml`, on every
+push and pull request):
+
+| Check | Dart | native tests | plugin (`maplibre_view.cc`) |
+|---|---|---|---|
+| `dart format`, `flutter analyze --fatal-infos`, `flutter test` | yes | | |
+| clang-format (`.clang-format`, Google style) | | yes | yes |
+| compile with `-Wall -Wextra -Werror` | | yes | yes |
+| clang-tidy (`.clang-tidy`, same rules as video_grabber) | | yes | yes |
+| cppcheck (warning, performance, portability) | | yes | yes |
+| AddressSanitizer + UndefinedBehaviorSanitizer | | yes | |
+| CodeQL, `security-extended` (`.github/workflows/codeql.yml`) | | yes | yes |
+
+The plugin needs the headers of ivi-homescreen and MapLibre; CI fetches
+them pinned (`tools/fetch_ihs_headers.sh`, `tools/fetch_maplibre.sh x64`)
+and fails if they are missing (`REQUIRE_PLUGIN=1`). Locally:
+
+```sh
+tools/fetch_maplibre.sh x64
+IHS_SOURCE_DIR=<ivi-homescreen> tools/analyze.sh
+```
+
+The sanitizers run the native tests only, among them 20000 random creation
+params in exact-size buffers for `ParseConfig`. The plugin itself needs a
+running shell with a GPU, so it is not run in CI; on the Pi it is tested by
+hand (see [Measured](#measured)). Exceptions to a rule are marked in the code
+with `NOLINT` and the reason next to it.
+
 ## Using it
 
 ```dart
