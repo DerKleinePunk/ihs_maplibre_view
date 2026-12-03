@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - A pan glides out after release: `MaplibreView` hands the release speed to
   MapLibre (`mlv_gesture_end`, its friction defaults). `gesture()` takes
