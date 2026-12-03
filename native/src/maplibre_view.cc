@@ -515,8 +515,8 @@ class MapView {
 
     // MLV_AMBIENT_CACHE=<bytes>: limit of MapLibre's ambient cache (kept in
     // memory, no cache file; MapLibre's default is 50 MB). 0 turns it off.
-    if (const char* a = std::getenv(
-            "MLV_AMBIENT_CACHE")) {  // NOLINT(concurrency-mt-unsafe)
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, nothing sets it.
+    if (const char* a = std::getenv("MLV_AMBIENT_CACHE")) {
       if (const auto bytes = ParseUnsigned(a)) {
         maplibre_native_ffi_runtime_set_maximum_ambient_cache_size_async(
             runtime_, *bytes, nullptr, nullptr);
@@ -531,11 +531,12 @@ class MapView {
     MaplibreNativeFfiMapOptions* mopts = maplibre_native_ffi_map_options_new();
     // MLV_TILE_CACHE=0: drop tiles once they leave the view (less memory,
     // more loading when panning back).
-    if (const char* t =
-            std::getenv("MLV_TILE_CACHE")) {  // NOLINT(concurrency-mt-unsafe)
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, nothing sets it.
+    if (const char* t = std::getenv("MLV_TILE_CACHE")) {
       const auto on = ParseUnsigned(t);
       if (on && *on <= 1) {
-        maplibre_native_ffi_map_options_set_tile_cache_enabled(mopts, *on != 0);
+        maplibre_native_ffi_map_options_set_tile_cache_enabled(
+            mopts, *on != 0 ? TRUE : FALSE);
         std::fprintf(stderr, "[maplibre_view] tile cache %s\n",
                      *on != 0 ? "on" : "off");
       } else {
