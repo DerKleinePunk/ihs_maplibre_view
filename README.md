@@ -142,7 +142,9 @@ the view's status and camera.
 
 Environment of the native plugin: `MLV_MODE=egl|dmabuf` forces a path, `MLV_STYLE` overrides the
 style URL, `MLV_TRANSFORM` the layer transform of the EGLImage path, `MLV_PACE=<n>` how many frames may
-wait for the display (0: no waiting).
+wait for the display (0: no waiting), `MLV_AMBIENT_CACHE=<bytes>` the limit of MapLibre's ambient
+cache (kept in memory, default 50 MB, 0: off) and `MLV_TILE_CACHE=0` drops tiles once they leave the
+view.
 
 ## Status
 
