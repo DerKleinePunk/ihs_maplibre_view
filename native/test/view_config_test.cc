@@ -108,12 +108,28 @@ void TestParseConfigRandom() {
   Check(mlv::ParseConfig(nullptr, 64).style.empty(), "null data, size 64");
 }
 
+void TestParseUnsigned() {
+  using mlv::ParseUnsigned;
+  Check(ParseUnsigned("0") == 0u, "zero");
+  Check(ParseUnsigned("52428800") == 52428800u, "50 MB");
+  Check(ParseUnsigned("18446744073709551615") == UINT64_MAX, "max");
+  Check(!ParseUnsigned("18446744073709551616"), "overflow");
+  Check(!ParseUnsigned(nullptr), "null");
+  Check(!ParseUnsigned(""), "empty");
+  Check(!ParseUnsigned("-1"), "negative");
+  Check(!ParseUnsigned("+1"), "plus");
+  Check(!ParseUnsigned(" 1"), "space");
+  Check(!ParseUnsigned("1 "), "trailing space");
+  Check(!ParseUnsigned("50MB"), "unit");
+}
+
 }  // namespace
 
 int main() {
   TestChooseMode();
   TestParseConfig();
   TestParseConfigRandom();
+  TestParseUnsigned();
   {
     const char* text = "key=nav\nkeep_ms=5000\n";
     const auto c = mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text),

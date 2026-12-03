@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -106,6 +107,21 @@ inline Config ParseConfig(const uint8_t* data, size_t size) {
     }
   }
   return c;
+}
+
+// A whole unsigned decimal number from an environment variable (e.g.
+// MLV_AMBIENT_CACHE); nullopt for null, empty, signs, spaces or trailing text.
+inline std::optional<uint64_t> ParseUnsigned(const char* text) {
+  if (text == nullptr || *text < '0' || *text > '9') {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(text, &end, 10);
+  if (errno != 0 || end == text || *end != '\0') {
+    return std::nullopt;
+  }
+  return static_cast<uint64_t>(v);
 }
 
 }  // namespace mlv
