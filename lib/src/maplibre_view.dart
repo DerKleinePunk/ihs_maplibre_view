@@ -183,7 +183,12 @@ class _MaplibreViewState extends State<MaplibreView> {
 
   void _onScaleEnd(ScaleEndDetails d) {
     final id = _viewId;
-    if (id != null) _api.gesture(id, GesturePhase.end);
+    // The content follows the finger: its release speed lets the map glide
+    // out, as flutter_map does.
+    final v = d.velocity.pixelsPerSecond;
+    if (id != null) {
+      _api.gesture(id, GesturePhase.end, velocityX: v.dx, velocityY: v.dy);
+    }
     widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
   }
 

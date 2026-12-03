@@ -41,10 +41,16 @@ class FakeApi implements MaplibreNativeApi {
     double scale = 1,
     double anchorX = 0,
     double anchorY = 0,
+    double velocityX = 0,
+    double velocityY = 0,
   }) {
     calls.add('gesture $viewId ${phase.name} $dx $dy');
+    velocities.add(Offset(velocityX, velocityY));
     return true;
   }
+
+  /// Release velocity of each gesture call (zero outside an end).
+  final List<Offset> velocities = [];
 
   @override
   ViewStats? stats(int viewId) => null;
@@ -240,6 +246,15 @@ void main() {
     expect(phases.first, GesturePhase.begin);
     expect(phases.last, GesturePhase.end);
     expect(panX, greaterThan(0));
+    // A slow drag ends without speed: no glide.
+    expect(api.velocities.last.distance, lessThan(200));
+
+    // A fling to the left hands its speed over, so the map glides out.
+    await tester.fling(find.byType(MaplibreView), const Offset(-200, 0), 1500);
+    await tester.pumpAndSettle();
+    expect(api.calls.last, startsWith('gesture $viewId end'));
+    expect(api.velocities.last.dx, lessThan(-1000));
+    expect(api.velocities.last.dy.abs(), lessThan(1));
   });
 
   testWidgets('falls back and reports when the style fails to load', (

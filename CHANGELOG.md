@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- A pan glides out after release: `MaplibreView` hands the release speed to
+  MapLibre (`mlv_gesture_end`, its friction defaults). `gesture()` takes
+  `velocityX`/`velocityY` for `GesturePhase.end`; an older library without
+  `mlv_gesture_end` ends without a glide.
+- `MLV_AMBIENT_CACHE=<bytes>` and `MLV_TILE_CACHE=0` tune MapLibre's caches
+  (memory measurements).
+
 ## 0.1.0
 
 First release. MapLibre Native (maplibre-native-ffi v0.202611.0) as an

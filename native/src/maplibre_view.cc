@@ -421,6 +421,32 @@ class MapView {
     g_object_unref(d);
   }
 
+  // Ends a gesture whose content moved at (@vx, @vy) logical pixels per second
+  // at release: MapLibre lets the pan glide out with its friction defaults
+  // (half-life like UIScrollView, no glide below 200 px/s).
+  void GestureEnd(double vx, double vy) {
+    if (map_ == nullptr) {
+      return;
+    }
+    MaplibreNativeFfiCameraDelta* d = maplibre_native_ffi_camera_delta_new();
+    maplibre_native_ffi_camera_delta_set_gesture_phase(
+        d, MAPLIBRE_NATIVE_FFI_GESTURE_PHASE_END);
+    if (vx != 0 || vy != 0) {
+      MaplibreNativeFfiScreenPoint const v{vx, vy};
+      MaplibreNativeFfiPanMomentum* pan =
+          maplibre_native_ffi_pan_momentum_new();
+      maplibre_native_ffi_pan_momentum_set_velocity(pan, &v);
+      MaplibreNativeFfiGestureMomentum* m =
+          maplibre_native_ffi_gesture_momentum_new();
+      maplibre_native_ffi_gesture_momentum_set_pan(m, pan);
+      maplibre_native_ffi_camera_delta_set_momentum(d, m);
+      g_object_unref(m);
+      g_object_unref(pan);
+    }
+    maplibre_native_ffi_map_apply_camera_delta_async(map_, d, nullptr, nullptr);
+    g_object_unref(d);
+  }
+
  private:
   void ready_cv_wait(std::unique_lock<std::mutex>& lock) {
     ready_cv_.wait(lock, [this] { return ctx_ready_; });
@@ -1776,6 +1802,16 @@ __attribute__((visibility("default"))) int mlv_gesture(int32_t id,
   return mlv::WithView(id, [=](mlv::MapView* v) {
     v->Post([=] { v->Gesture(phase, dx, dy, scale, ax, ay); });
   });
+}
+
+// Gesture end with the content's velocity at release (@vx, @vy in logical
+// pixels per second): the pan glides out. Same as mlv_gesture with phase 3
+// when both are 0.
+__attribute__((visibility("default"))) int mlv_gesture_end(int32_t id,
+                                                           double vx,
+                                                           double vy) {
+  return mlv::WithView(
+      id, [=](mlv::MapView* v) { v->Post([=] { v->GestureEnd(vx, vy); }); });
 }
 
 // Counters: out[0] demanded, out[1] submitted, out[2] presented,

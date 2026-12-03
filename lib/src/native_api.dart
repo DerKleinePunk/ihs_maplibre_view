@@ -138,6 +138,10 @@ abstract class MaplibreNativeApi {
 
   /// Pans by ([dx], [dy]) view pixels and/or scales by [scale] around
   /// ([anchorX], [anchorY]). false if the view is gone.
+  ///
+  /// With [GesturePhase.end], ([velocityX], [velocityY]) is how fast the
+  /// content moved at release, in logical pixels per second: the pan glides
+  /// out (MapLibre's friction, nothing below 200 px/s).
   bool gesture(
     int viewId,
     GesturePhase phase, {
@@ -146,6 +150,8 @@ abstract class MaplibreNativeApi {
     double scale = 1,
     double anchorX = 0,
     double anchorY = 0,
+    double velocityX = 0,
+    double velocityY = 0,
   });
 
   /// Frame counters, or null if the view does not exist.
@@ -191,6 +197,8 @@ typedef _GestureC =
     );
 typedef _GestureDart =
     int Function(int, int, double, double, double, double, double);
+typedef _GestureEndC = ffi.Int32 Function(ffi.Int32, ffi.Double, ffi.Double);
+typedef _GestureEndDart = int Function(int, double, double);
 typedef _StatsC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint64>);
 typedef _StatsDart = int Function(int, ffi.Pointer<ffi.Uint64>);
 typedef _CameraPaddedC =
@@ -258,6 +266,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   final List<String> _candidates;
   _CameraDart? _camera;
   _GestureDart? _gesture;
+  _GestureEndDart? _gestureEnd;
   _StatsDart? _stats;
   _StateDart? _state;
   _CameraPaddedDart? _cameraPadded;
@@ -296,6 +305,12 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       )();
       _camera = lib.lookupFunction<_CameraC, _CameraDart>('mlv_camera');
       _gesture = lib.lookupFunction<_GestureC, _GestureDart>('mlv_gesture');
+      // Since 0.2.0; an older library ends gestures without a glide.
+      if (lib.providesSymbol('mlv_gesture_end')) {
+        _gestureEnd = lib.lookupFunction<_GestureEndC, _GestureEndDart>(
+          'mlv_gesture_end',
+        );
+      }
       _stats = lib.lookupFunction<_StatsC, _StatsDart>('mlv_stats');
       _state = lib.lookupFunction<_StateC, _StateDart>('mlv_state');
       _cameraPadded = lib.lookupFunction<_CameraPaddedC, _CameraPaddedDart>(
@@ -350,10 +365,27 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
     double scale = 1,
     double anchorX = 0,
     double anchorY = 0,
-  }) =>
-      (_gesture?.call(viewId, phase.index, dx, dy, scale, anchorX, anchorY) ??
-          -1) ==
-      0;
+    double velocityX = 0,
+    double velocityY = 0,
+  }) {
+    final end = _gestureEnd;
+    if (phase == GesturePhase.end &&
+        end != null &&
+        (velocityX != 0 || velocityY != 0)) {
+      return end(viewId, velocityX, velocityY) == 0;
+    }
+    return (_gesture?.call(
+              viewId,
+              phase.index,
+              dx,
+              dy,
+              scale,
+              anchorX,
+              anchorY,
+            ) ??
+            -1) ==
+        0;
+  }
 
   @override
   ViewStats? stats(int viewId) {
