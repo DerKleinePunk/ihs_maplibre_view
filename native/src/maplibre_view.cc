@@ -405,6 +405,7 @@ class MapView {
     if (map_ == nullptr) {
       return;
     }
+    MarkMoving();
     MaplibreNativeFfiCameraDelta* d = maplibre_native_ffi_camera_delta_new();
     if (dx != 0 || dy != 0) {
       MaplibreNativeFfiScreenPoint const off{dx, dy};
@@ -428,6 +429,7 @@ class MapView {
     if (map_ == nullptr) {
       return;
     }
+    MarkMoving();
     MaplibreNativeFfiCameraDelta* d = maplibre_native_ffi_camera_delta_new();
     maplibre_native_ffi_camera_delta_set_gesture_phase(
         d, MAPLIBRE_NATIVE_FFI_GESTURE_PHASE_END);
@@ -1010,6 +1012,13 @@ class MapView {
     Hold(frame, release);
   }
 
+  void MarkMoving() {
+    if (frame_log_) {
+      fl_moving_until_ =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    }
+  }
+
   void NoteFrame() {
     if (!frame_log_) {
       return;
@@ -1018,9 +1027,13 @@ class MapView {
     const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(
                          now - fl_last_frame_)
                          .count();
-    // A pause without redraws (nothing moved) is no stall.
-    if (fl_frames_ > 0 && gap < 1000000) {
-      fl_max_gap_us_ = std::max(fl_max_gap_us_, static_cast<int64_t>(gap));
+    if (now < fl_moving_until_) {
+      ++fl_moving_frames_;
+      if (fl_moving_frames_ > 1) {
+        fl_max_gap_us_ = std::max(fl_max_gap_us_, static_cast<int64_t>(gap));
+      }
+    } else {
+      fl_moving_frames_ = 0;
     }
     fl_last_frame_ = now;
     ++fl_frames_;
@@ -1035,9 +1048,10 @@ class MapView {
     if (fl_frames_ > 0 || fl_tiles_ > 0) {
       std::fprintf(
           stderr,
-          "[maplibre_view] view %d frames %llu presented %llu "
+          "[maplibre_view] t %.1f view %d frames %llu presented %llu "
           "max_gap_ms %.1f tiles %llu sources %llu\n",
-          id_, static_cast<unsigned long long>(fl_frames_),
+          std::chrono::duration<double>(now.time_since_epoch()).count(), id_,
+          static_cast<unsigned long long>(fl_frames_),
           static_cast<unsigned long long>(presented - fl_presented_base_),
           static_cast<double>(fl_max_gap_us_) / 1000.0,
           static_cast<unsigned long long>(fl_tiles_),
@@ -1545,6 +1559,10 @@ class MapView {
   int64_t fl_max_gap_us_ = 0;
   uint64_t fl_tiles_ = 0;
   uint64_t fl_sources_ = 0;
+  // Gaps count only while a gesture or its glide moves the map (until 1.5 s
+  // after release); pauses with nothing to draw are no stalls.
+  std::chrono::steady_clock::time_point fl_moving_until_;
+  uint64_t fl_moving_frames_ = 0;
 };
 
 std::mutex g_views_mutex;
