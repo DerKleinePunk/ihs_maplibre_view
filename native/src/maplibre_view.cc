@@ -476,6 +476,14 @@ class MapView {
         QueryCamera();
         continue;
       }
+      if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_TILE_ACTION) {
+        ++fl_tiles_;
+        continue;
+      }
+      if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_SOURCE_CHANGED) {
+        ++fl_sources_;
+        continue;
+      }
       if (type == MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_MAP_STYLE_LOADED) {
         style_loaded_ = true;
         for (const auto& [name, im] : images_by_name_) {
@@ -554,6 +562,11 @@ class MapView {
       }
     }
 
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, nothing sets it.
+    if (const char* f = std::getenv("MLV_FRAMELOG")) {
+      frame_log_ = std::strcmp(f, "1") == 0;
+    }
+
     MaplibreNativeFfiMapOptions* mopts = maplibre_native_ffi_map_options_new();
     // MLV_TILE_CACHE=0: drop tiles once they leave the view (less memory,
     // more loading when panning back).
@@ -581,7 +594,11 @@ class MapView {
             MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_STYLE_LOADED |
             MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_LOADING_FAILED |
             MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_RENDER_ERROR |
-            MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_CAMERA_DID_CHANGE));
+            MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_CAMERA_DID_CHANGE |
+            (frame_log_
+                 ? (MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_TILE_ACTION |
+                    MAPLIBRE_NATIVE_FFI_RUNTIME_EVENT_FLAG_MAP_SOURCE_CHANGED)
+                 : 0)));
     map_ = maplibre_native_ffi_runtime_create_map(runtime_, mopts, &err);
     g_object_unref(mopts);
     if (map_ == nullptr) {
@@ -989,7 +1006,49 @@ class MapView {
       return;
     }
     stats_.submitted.fetch_add(1);
+    NoteFrame();
     Hold(frame, release);
+  }
+
+  void NoteFrame() {
+    if (!frame_log_) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(
+                         now - fl_last_frame_)
+                         .count();
+    // A pause without redraws (nothing moved) is no stall.
+    if (fl_frames_ > 0 && gap < 1000000) {
+      fl_max_gap_us_ = std::max(fl_max_gap_us_, static_cast<int64_t>(gap));
+    }
+    fl_last_frame_ = now;
+    ++fl_frames_;
+    FlushFrameLog(now);
+  }
+
+  void FlushFrameLog(std::chrono::steady_clock::time_point now) {
+    if (now - fl_window_ < std::chrono::seconds(1)) {
+      return;
+    }
+    const uint64_t presented = stats_.presented.load();
+    if (fl_frames_ > 0 || fl_tiles_ > 0) {
+      std::fprintf(
+          stderr,
+          "[maplibre_view] view %d frames %llu presented %llu "
+          "max_gap_ms %.1f tiles %llu sources %llu\n",
+          id_, static_cast<unsigned long long>(fl_frames_),
+          static_cast<unsigned long long>(presented - fl_presented_base_),
+          static_cast<double>(fl_max_gap_us_) / 1000.0,
+          static_cast<unsigned long long>(fl_tiles_),
+          static_cast<unsigned long long>(fl_sources_));
+    }
+    fl_window_ = now;
+    fl_presented_base_ = presented;
+    fl_frames_ = 0;
+    fl_max_gap_us_ = 0;
+    fl_tiles_ = 0;
+    fl_sources_ = 0;
   }
 
   // True while too many submitted frames wait for the display; then the
@@ -1220,6 +1279,7 @@ class MapView {
       return;
     }
     stats_.submitted.fetch_add(1);
+    NoteFrame();
     Hold(frame, release);
   }
 
@@ -1473,6 +1533,18 @@ class MapView {
   std::atomic<bool> suspended_{false};
   bool format_logged_ = false;
   Stats stats_;
+
+  // MLV_FRAMELOG=1: once a second, frames submitted/presented, the longest
+  // gap between two frames and MapLibre's tile and source events (to see
+  // where a glide stalls). View thread only.
+  bool frame_log_ = false;
+  std::chrono::steady_clock::time_point fl_window_;
+  std::chrono::steady_clock::time_point fl_last_frame_;
+  uint64_t fl_frames_ = 0;
+  uint64_t fl_presented_base_ = 0;
+  int64_t fl_max_gap_us_ = 0;
+  uint64_t fl_tiles_ = 0;
+  uint64_t fl_sources_ = 0;
 };
 
 std::mutex g_views_mutex;
