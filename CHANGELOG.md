@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - `tools/fetch_maplibre.sh` takes `libmaplibre-native-c.so` from
   DerKleinePunk/maplibre-native-ffi v0.202611.0-carnine.1: upstream

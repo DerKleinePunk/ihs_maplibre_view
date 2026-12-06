@@ -2,7 +2,7 @@ name: ihs_maplibre_view
 description: >-
   MapLibre Native as an ivi-homescreen platform view (Flutter widget and FFI
   bindings for the native plugin libmaplibre_view.so).
-version: 0.2.0
+version: 0.2.1
 repository: https://github.com/DerKleinePunk/ihs_maplibre_view
 publish_to: none
 
