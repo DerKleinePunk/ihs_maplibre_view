@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- `tools/fetch_maplibre.sh` takes `libmaplibre-native-c.so` from
+  DerKleinePunk/maplibre-native-ffi v0.202611.0-carnine.1: upstream
+  v0.202611.0 plus a fix for the uniform buffer pool, which grew without bound
+  on the Raspberry Pi 4 (about 300 MB per hour with the map on screen). The
+  GObject binding stays upstream's.
+
 ## 0.2.0
 
 - A pan glides out after release: `MaplibreView` hands the release speed to

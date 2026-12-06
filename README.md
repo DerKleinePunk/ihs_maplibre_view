@@ -46,7 +46,11 @@ Under WSLg (wayland-egl, Mesa d3d12 on an RTX A2000) the EGLImage path shows 13â
 ## Building
 
 MapLibre Native comes as the prebuilt packages of a pinned maplibre-native-ffi release, checked by
-SHA-256 and not committed:
+SHA-256 and not committed. The C library is taken from our fork's release
+[v0.202611.0-carnine.1](https://github.com/DerKleinePunk/maplibre-native-ffi/releases/tag/v0.202611.0-carnine.1):
+upstream v0.202611.0 plus one fix that stops MapLibre's uniform buffer pool from growing without
+bound on the Raspberry Pi 4 ([issue](https://github.com/DerKleinePunk/maplibre-native-ffi/issues/1)).
+The GObject binding is upstream's.
 
 ```sh
 tools/fetch_maplibre.sh arm64   # or x64
