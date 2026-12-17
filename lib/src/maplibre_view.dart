@@ -20,6 +20,8 @@ Uint8List encodeCreationParams({
   required double zoom,
   String? mapKey,
   Duration keepAlive = const Duration(minutes: 5),
+  bool pinchPan = true,
+  bool zoomAtCenter = false,
 }) {
   final lines = [
     'style=${styleUrl.replaceAll('\n', '')}',
@@ -30,6 +32,8 @@ Uint8List encodeCreationParams({
       'key=${mapKey.replaceAll('\n', '')}',
       'keep_ms=${keepAlive.inMilliseconds}',
     ],
+    if (!pinchPan) 'pinch_pan=0',
+    if (zoomAtCenter) 'zoom_anchor=center',
   ];
   return Uint8List.fromList(utf8.encode('${lines.join('\n')}\n'));
 }
@@ -53,6 +57,8 @@ class MaplibreView extends StatefulWidget {
     this.onError,
     this.onGesture,
     this.enableGestures = true,
+    this.pinchPan = true,
+    this.zoomAtCenter = false,
     this.unavailable = const SizedBox.shrink(),
   });
 
@@ -91,8 +97,20 @@ class MaplibreView extends StatefulWidget {
   /// on a drag or keep track of the zoom (log2 of the scale product).
   final void Function(GesturePhase phase, Offset pan, double scale)? onGesture;
 
-  /// Pan and pinch move the map (handled in Flutter, sent as camera deltas).
+  /// Pan and pinch move the map. With a library that takes raw pointers
+  /// ([MaplibreNativeApi.pointerInput]) MapLibre's gesture recognizer does it,
+  /// with its own glide and double-tap zoom; otherwise Flutter recognizes the
+  /// gestures and sends camera deltas. [onGesture] reports them either way.
   final bool enableGestures;
+
+  /// Two fingers that move together pan the map. false: they only zoom.
+  /// Needs a library with pointer input.
+  final bool pinchPan;
+
+  /// A pinch zooms around the camera's center (with padding, where the
+  /// camera's focus places it) instead of the point between the fingers.
+  /// Needs a library with pointer input.
+  final bool zoomAtCenter;
 
   /// Shown instead of the map when the native library could not be loaded,
   /// the view could not be created, or the map failed (see [onError]).
@@ -154,11 +172,26 @@ class _MaplibreViewState extends State<MaplibreView> {
     });
   }
 
+  void _sendPointer(PointerPhase phase, PointerEvent e) {
+    final id = _viewId;
+    if (id == null) return;
+    _api.pointer(
+      id,
+      phase,
+      e.pointer,
+      e.localPosition.dx,
+      e.localPosition.dy,
+      touch: e.kind != PointerDeviceKind.mouse,
+    );
+  }
+
   void _onScaleStart(ScaleStartDetails d) {
     _lastFocal = d.localFocalPoint;
     _lastScale = 1;
     final id = _viewId;
-    if (id != null) _api.gesture(id, GesturePhase.begin);
+    if (id != null && !_api.pointerInput) {
+      _api.gesture(id, GesturePhase.begin);
+    }
     widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
   }
 
@@ -169,15 +202,17 @@ class _MaplibreViewState extends State<MaplibreView> {
     final scale = _lastScale == 0 ? 1.0 : d.scale / _lastScale;
     _lastFocal = d.localFocalPoint;
     _lastScale = d.scale;
-    _api.gesture(
-      id,
-      GesturePhase.update,
-      dx: delta.dx,
-      dy: delta.dy,
-      scale: scale,
-      anchorX: d.localFocalPoint.dx,
-      anchorY: d.localFocalPoint.dy,
-    );
+    if (!_api.pointerInput) {
+      _api.gesture(
+        id,
+        GesturePhase.update,
+        dx: delta.dx,
+        dy: delta.dy,
+        scale: scale,
+        anchorX: d.localFocalPoint.dx,
+        anchorY: d.localFocalPoint.dy,
+      );
+    }
     widget.onGesture?.call(GesturePhase.update, delta, scale);
   }
 
@@ -186,7 +221,7 @@ class _MaplibreViewState extends State<MaplibreView> {
     // The content follows the finger: its release speed lets the map glide
     // out, as flutter_map does.
     final v = d.velocity.pixelsPerSecond;
-    if (id != null) {
+    if (id != null && !_api.pointerInput) {
       _api.gesture(id, GesturePhase.end, velocityX: v.dx, velocityY: v.dy);
     }
     widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
@@ -222,6 +257,8 @@ class _MaplibreViewState extends State<MaplibreView> {
                 zoom: widget.zoom,
                 mapKey: widget.mapKey,
                 keepAlive: widget.keepAlive,
+                pinchPan: widget.pinchPan,
+                zoomAtCenter: widget.zoomAtCenter,
               ),
               size: physical,
             );
@@ -241,12 +278,22 @@ class _MaplibreViewState extends State<MaplibreView> {
       },
     );
     if (!widget.enableGestures) return view;
-    return GestureDetector(
+    final detector = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onScaleStart: _onScaleStart,
       onScaleUpdate: _onScaleUpdate,
       onScaleEnd: _onScaleEnd,
       child: view,
+    );
+    if (!_api.pointerInput) return detector;
+    // MapLibre recognizes the gestures from the raw pointers; the detector
+    // above only reports them to [MaplibreView.onGesture].
+    return Listener(
+      onPointerDown: (e) => _sendPointer(PointerPhase.down, e),
+      onPointerMove: (e) => _sendPointer(PointerPhase.move, e),
+      onPointerUp: (e) => _sendPointer(PointerPhase.up, e),
+      onPointerCancel: (e) => _sendPointer(PointerPhase.cancel, e),
+      child: detector,
     );
   }
 }

@@ -67,10 +67,17 @@ struct Config {
   // later view with the same key takes it over (style, tiles, camera kept).
   std::string key;
   long keep_ms = 300000;
+  // Touch gestures (MapLibre's gesture recognizer). Two fingers that move
+  // together pan the map; false: they only zoom.
+  bool pinch_pan = true;
+  // A pinch zooms around the point between the fingers; true: around the
+  // camera's center (with padding, where the camera's focus places it).
+  bool zoom_at_center = false;
 };
 
 // creationParams: UTF-8 text, one key=value per line (style, lat, lon,
-// zoom, key, keep_ms). Unknown keys and lines without '=' are ignored.
+// zoom, key, keep_ms, pinch_pan=0|1, zoom_anchor=focal|center). Unknown keys,
+// unknown values and lines without '=' are ignored.
 inline Config ParseConfig(const uint8_t* data, size_t size) {
   Config c;
   const std::string text(reinterpret_cast<const char*>(data),
@@ -104,6 +111,14 @@ inline Config ParseConfig(const uint8_t* data, size_t size) {
       c.key = v;
     } else if (k == "keep_ms") {
       c.keep_ms = std::max(0L, std::strtol(v.c_str(), nullptr, 10));
+    } else if (k == "pinch_pan") {
+      if (v == "0" || v == "1") {
+        c.pinch_pan = v == "1";
+      }
+    } else if (k == "zoom_anchor") {
+      if (v == "focal" || v == "center") {
+        c.zoom_at_center = v == "center";
+      }
     }
   }
   return c;

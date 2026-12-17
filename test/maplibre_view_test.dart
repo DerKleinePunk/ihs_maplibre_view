@@ -6,9 +6,26 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ihs_maplibre_view/ihs_maplibre_view.dart';
 
 class FakeApi implements MaplibreNativeApi {
-  FakeApi({this.loads = true});
+  FakeApi({this.loads = true, this.pointerInput = false});
 
   final bool loads;
+
+  @override
+  final bool pointerInput;
+
+  @override
+  bool pointer(
+    int viewId,
+    PointerPhase phase,
+    int pointer,
+    double x,
+    double y, {
+    bool touch = true,
+  }) {
+    calls.add('pointer $viewId ${phase.name}');
+    return pointerInput;
+  }
+
   ViewStatus nextStatus = const ViewStatus(MapPhase.starting);
   final List<String> calls = [];
 
@@ -196,6 +213,62 @@ void main() {
     );
     expect(find.text('no map'), findsOneWidget);
     expect(api.calls, ['register']);
+  });
+
+  test('encodeCreationParams writes the gesture settings only when set', () {
+    String text({bool pinchPan = true, bool zoomAtCenter = false}) =>
+        utf8.decode(
+          encodeCreationParams(
+            styleUrl: 'file:///s.json',
+            latitude: 1,
+            longitude: 2,
+            zoom: 3,
+            pinchPan: pinchPan,
+            zoomAtCenter: zoomAtCenter,
+          ),
+        );
+    expect(text(), isNot(contains('pinch_pan')));
+    expect(text(), isNot(contains('zoom_anchor')));
+    final set = text(pinchPan: false, zoomAtCenter: true);
+    expect(set, contains('pinch_pan=0\n'));
+    expect(set, contains('zoom_anchor=center\n'));
+  });
+
+  testWidgets('with pointer input the pointers go to MapLibre, no deltas', (
+    tester,
+  ) async {
+    mockPlatformViews(tester);
+    final api = FakeApi(pointerInput: true);
+    int? viewId;
+    final phases = <GesturePhase>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 50,
+          longitude: 8,
+          api: api,
+          onCreated: (id) => viewId = id,
+          onGesture: (phase, pan, scale) => phases.add(phase),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(viewId, isNotNull);
+
+    await tester.drag(find.byType(MaplibreView), const Offset(40, 0));
+    await tester.pumpAndSettle();
+
+    final pointers = api.calls.where((c) => c.startsWith('pointer ')).toList();
+    expect(pointers.first, 'pointer $viewId down');
+    expect(pointers, contains('pointer $viewId move'));
+    expect(pointers.last, 'pointer $viewId up');
+    // MapLibre moves the camera itself: no camera deltas from Flutter ...
+    expect(api.calls.where((c) => c.startsWith('gesture ')), isEmpty);
+    // ... but the host still hears about the gesture.
+    expect(phases.first, GesturePhase.begin);
+    expect(phases, contains(GesturePhase.update));
+    expect(phases.last, GesturePhase.end);
   });
 
   testWidgets('creates the view and turns a drag into camera deltas', (

@@ -149,6 +149,7 @@ class MapView {
       // No GL work while parked: the shell may be shutting down and taking
       // its EGL display (our share group) with it.
       parked_ = true;
+      DisposeRecognizer();  // the next view makes its own, with its config
       view_ = nullptr;
       suspended_.store(true);
       ReleaseHeld();
@@ -440,6 +441,54 @@ class MapView {
     g_object_unref(d);
   }
 
+  // Raw pointer input for MapLibre's gesture recognizer, in logical pixels:
+  // @phase 0 down, 1 move, 2 up, 3 cancel. The recognizer pans, pinches,
+  // glides and double-tap zooms by itself; the time comes from this thread's
+  // monotonic clock, the same one its ticks use. View thread.
+  void Pointer(int phase, uint32_t pointer, double x, double y, bool touch) {
+    if (map_ == nullptr || parked_) {
+      return;
+    }
+    if (recognizer_ == nullptr && !CreateRecognizer()) {
+      return;
+    }
+    MarkMoving();
+    MaplibreNativeFfiGestureInput* input = nullptr;
+    MaplibreNativeFfiGesturePointer const p{pointer, {x, y}};
+    switch (phase) {
+      case 0: {
+        // The flags are bits; the header declares them as a plain enum.
+        constexpr auto kFlags =
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+            static_cast<MaplibreNativeFfiGesturePointerFlag>(
+                MAPLIBRE_NATIVE_FFI_GESTURE_POINTER_ALLOW_PINCH |
+                MAPLIBRE_NATIVE_FFI_GESTURE_POINTER_ALLOW_TAP_DRAG);
+        MaplibreNativeFfiGesturePointerDown const down{
+            pointer,
+            touch ? MAPLIBRE_NATIVE_FFI_POINTER_KIND_TOUCH
+                  : MAPLIBRE_NATIVE_FFI_POINTER_KIND_MOUSE,
+            {x, y},
+            MAPLIBRE_NATIVE_FFI_GESTURE_DRAG_PAN,
+            kFlags};
+        input = maplibre_native_ffi_gesture_input_new_pointer_down(&down);
+        break;
+      }
+      case 1:
+        input = maplibre_native_ffi_gesture_input_new_pointer_move(&p);
+        break;
+      case 2:
+        input = maplibre_native_ffi_gesture_input_new_pointer_up(&p);
+        break;
+      case 3:
+        input = maplibre_native_ffi_gesture_input_new_pointer_cancel(&p);
+        break;
+      default:
+        return;
+    }
+    HandleGesture(input);
+    maplibre_native_ffi_gesture_input_free(input);
+  }
+
   // Ends a gesture whose content moved at (@vx, @vy) logical pixels per second
   // at release. Probe on mln-rs: the glide is an eased delta of v * tau
   // (exponential decay with a time constant like UIScrollView's), no glide
@@ -469,6 +518,110 @@ class MapView {
   }
 
  private:
+  // Creates the gesture recognizer for this view's map, with the gesture
+  // settings of its config. No bearing or pitch: the view never rotates or
+  // tilts by touch. View thread.
+  bool CreateRecognizer() {
+    MaplibreNativeFfiGestureOptions* opts =
+        maplibre_native_ffi_gesture_options_new();
+    MaplibreNativeFfiGestureAxes* axes = maplibre_native_ffi_gesture_axes_new();
+    maplibre_native_ffi_gesture_axes_set_bearing(axes, FALSE);
+    maplibre_native_ffi_gesture_axes_set_pitch(axes, FALSE);
+    maplibre_native_ffi_gesture_options_set_axes(opts, axes);
+    MaplibreNativeFfiGestureBehaviorOptions* behavior =
+        maplibre_native_ffi_gesture_behavior_options_new();
+    MaplibreNativeFfiGesturePinchOptions* pinch =
+        maplibre_native_ffi_gesture_pinch_options_new();
+    maplibre_native_ffi_gesture_pinch_options_set_pan(
+        pinch, config_.pinch_pan ? TRUE : FALSE);
+    maplibre_native_ffi_gesture_pinch_options_set_zoom_anchor(
+        pinch, config_.zoom_at_center
+                   ? MAPLIBRE_NATIVE_FFI_GESTURE_ANCHOR_CAMERA_CENTER
+                   : MAPLIBRE_NATIVE_FFI_GESTURE_ANCHOR_FOCAL_POINT);
+    maplibre_native_ffi_gesture_behavior_options_set_pinch(behavior, pinch);
+    maplibre_native_ffi_gesture_options_set_gestures(opts, behavior);
+    GError* err = nullptr;
+    recognizer_ =
+        maplibre_native_ffi_map_gesture_recognizer_create(map_, opts, &err);
+    g_object_unref(pinch);
+    g_object_unref(behavior);
+    g_object_unref(axes);
+    g_object_unref(opts);
+    if (recognizer_ == nullptr) {
+      LogError(id_, "gesture recognizer", err);
+      return false;
+    }
+    return true;
+  }
+
+  // Feeds @input to the recognizer and arms the tick it asks for. A glide
+  // runs in the map by itself; ticks are only for long presses, pending taps
+  // and easing deltas. View thread.
+  void HandleGesture(const MaplibreNativeFfiGestureInput* input) {
+    if (recognizer_ == nullptr) {
+      return;
+    }
+    CancelGestureTick();
+    GError* err = nullptr;
+    const double now_ms = static_cast<double>(g_get_monotonic_time()) / 1000.0;
+    MaplibreNativeFfiGestureResult* r =
+        maplibre_native_ffi_gesture_recognizer_handle(recognizer_, input,
+                                                      now_ms, &err);
+    if (r == nullptr) {
+      LogError(id_, "gesture", err);
+      return;
+    }
+    double delay_ms = -1;
+    switch (maplibre_native_ffi_gesture_result_get_next_tick(r)) {
+      case MAPLIBRE_NATIVE_FFI_GESTURE_NEXT_TICK_FRAME:
+        delay_ms = kGestureFrameMs;
+        break;
+      case MAPLIBRE_NATIVE_FFI_GESTURE_NEXT_TICK_AT:
+        delay_ms = std::max(
+            1.0,
+            maplibre_native_ffi_gesture_result_get_next_tick_ms(r) - now_ms);
+        break;
+      default:
+        break;
+    }
+    maplibre_native_ffi_gesture_result_free(r);
+    if (delay_ms > 0) {
+      gesture_tick_ = g_timeout_source_new(static_cast<guint>(delay_ms));
+      g_source_set_callback(
+          gesture_tick_,
+          [](gpointer self) -> gboolean {
+            auto* v = static_cast<MapView*>(self);
+            g_source_unref(v->gesture_tick_);
+            v->gesture_tick_ = nullptr;
+            MaplibreNativeFfiGestureInput* tick =
+                maplibre_native_ffi_gesture_input_new_tick();
+            v->HandleGesture(tick);
+            maplibre_native_ffi_gesture_input_free(tick);
+            return G_SOURCE_REMOVE;
+          },
+          this, nullptr);
+      g_source_attach(gesture_tick_, ctx_);
+    }
+  }
+
+  void CancelGestureTick() {
+    if (gesture_tick_ != nullptr) {
+      g_source_destroy(gesture_tick_);
+      g_source_unref(gesture_tick_);
+      gesture_tick_ = nullptr;
+    }
+  }
+
+  // Before the map changes hands (park) or goes (teardown). A glide that the
+  // recognizer started keeps going in the map. View thread.
+  void DisposeRecognizer() {
+    CancelGestureTick();
+    if (recognizer_ != nullptr) {
+      g_object_unref(recognizer_);
+      recognizer_ = nullptr;
+    }
+  }
+
   // Sets the map's padding (top, left, bottom, right in view pixels). The
   // picture stays where it is; the camera that follows places the center.
   // View thread.
@@ -1443,6 +1596,7 @@ class MapView {
       return;
     }
     CancelKeepTimeout();
+    DisposeRecognizer();
     for (GSource** src : {&pacing_source_, &present_timeout_}) {
       if ((*src) != nullptr) {
         g_source_destroy(*src);
@@ -1652,6 +1806,10 @@ class MapView {
   std::array<double, 5> camera_{};
   bool has_camera_ = false;
   std::array<double, 4> padding_{};  // the map's padding; view thread
+  // MapLibre's gesture recognizer, created on the first pointer; view thread.
+  MaplibreNativeFfiGestureRecognizer* recognizer_ = nullptr;
+  GSource* gesture_tick_ = nullptr;
+  static constexpr double kGestureFrameMs = 16;
   std::map<std::string, StyleImage> images_by_name_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
@@ -2015,6 +2173,22 @@ __attribute__((visibility("default"))) int mlv_gesture_end(int32_t id,
                                                            double vy) {
   return mlv::WithView(
       id, [=](mlv::MapView* v) { v->Post([=] { v->GestureEnd(vx, vy); }); });
+}
+
+// Since 0.3.0: raw pointer input for MapLibre's gesture recognizer, which then
+// moves the camera itself (pan, pinch, glide, double tap). @phase 0 down,
+// 1 move, 2 up, 3 cancel; @pointer identifies a finger or the mouse for its
+// whole press; (@x, @y) in logical pixels of the view; @touch 1 for a touch
+// screen, 0 for a mouse. A host that sends pointers sends no mlv_gesture
+// deltas for the same input.
+__attribute__((visibility("default"))) int mlv_pointer(int32_t id,
+                                                       int32_t phase,
+                                                       uint32_t pointer,
+                                                       double x, double y,
+                                                       int32_t touch) {
+  return mlv::WithView(id, [=](mlv::MapView* v) {
+    v->Post([=] { v->Pointer(phase, pointer, x, y, touch != 0); });
+  });
 }
 
 // Counters: out[0] demanded, out[1] submitted, out[2] presented,
