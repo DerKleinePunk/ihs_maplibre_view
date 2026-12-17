@@ -264,15 +264,20 @@ class MapView {
     if (map_ == nullptr) {
       return;
     }
+    // Since v0.202612.5 the padding is the map's setting, not the camera's:
+    // it stays until changed. A camera without padding means none, as it did
+    // when the padding was part of each camera.
+    std::array<double, 4> const want =
+        padding != nullptr ? std::array<double, 4>{padding[0], padding[1],
+                                                   padding[2], padding[3]}
+                           : std::array<double, 4>{};
+    if (want != padding_) {
+      SetPadding(want);
+    }
     MaplibreNativeFfiCameraOptions* cam =
         maplibre_native_ffi_camera_options_new();
     MaplibreNativeFfiLatLng const ll{lat, lon};
     maplibre_native_ffi_camera_options_set_center(cam, &ll);
-    if (padding != nullptr) {
-      MaplibreNativeFfiEdgeInsets const insets{padding[0], padding[1],
-                                               padding[2], padding[3]};
-      maplibre_native_ffi_camera_options_set_padding(cam, &insets);
-    }
     if (zoom >= 0) {
       maplibre_native_ffi_camera_options_set_zoom(cam, zoom);
     }
@@ -316,7 +321,7 @@ class MapView {
               maplibre_native_ffi_map_get_camera_finish(
                   MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err);
           if (r == nullptr) {
-            if (err) {
+            if (err != nullptr) {
               g_error_free(err);
             }
             return;
@@ -464,6 +469,20 @@ class MapView {
   }
 
  private:
+  // Sets the map's padding (top, left, bottom, right in view pixels). The
+  // picture stays where it is; the camera that follows places the center.
+  // View thread.
+  void SetPadding(std::array<double, 4> const& p) {
+    MaplibreNativeFfiMapOptions* opts = maplibre_native_ffi_map_options_new();
+    MaplibreNativeFfiEdgeInsets const insets{p[0], p[1], p[2], p[3]};
+    maplibre_native_ffi_map_options_set_padding(opts, &insets);
+    maplibre_native_ffi_map_options_set_padding_keep(
+        opts, MAPLIBRE_NATIVE_FFI_PADDING_KEEP_PICTURE);
+    maplibre_native_ffi_map_set_options_async(map_, opts, nullptr, nullptr);
+    g_object_unref(opts);
+    padding_ = p;
+  }
+
   void ready_cv_wait(std::unique_lock<std::mutex>& lock) {
     ready_cv_.wait(lock, [this] { return ctx_ready_; });
   }
@@ -1461,8 +1480,8 @@ class MapView {
         [](GObject* obj, GAsyncResult* res, gpointer self) {
           auto* v = static_cast<MapView*>(self);
           GError* err = nullptr;
-          if (!maplibre_native_ffi_map_detach_target_finish(
-                  MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err)) {
+          if (maplibre_native_ffi_map_detach_target_finish(
+                  MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err) == FALSE) {
             LogError(v->id_, "detach target", err);
           }
           v->attached_ = false;
@@ -1484,11 +1503,11 @@ class MapView {
         [](GObject* obj, GAsyncResult* res, gpointer self) {
           auto* v = static_cast<MapView*>(self);
           GError* err = nullptr;
-          if (!maplibre_native_ffi_map_release_finish(
-                  MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err)) {
+          if (maplibre_native_ffi_map_release_finish(
+                  MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err) == FALSE) {
             LogError(v->id_, "release map", err);
           }
-          if (v->map_) {
+          if (v->map_ != nullptr) {
             g_object_unref(v->map_);
             v->map_ = nullptr;
           }
@@ -1509,11 +1528,11 @@ class MapView {
         [](GObject* obj, GAsyncResult* res, gpointer self) {
           auto* v = static_cast<MapView*>(self);
           GError* err = nullptr;
-          if (!maplibre_native_ffi_runtime_release_finish(
-                  MAPLIBRE_NATIVE_FFI_RUNTIME(obj), res, &err)) {
+          if (maplibre_native_ffi_runtime_release_finish(
+                  MAPLIBRE_NATIVE_FFI_RUNTIME(obj), res, &err) == FALSE) {
             LogError(v->id_, "release runtime", err);
           }
-          if (v->runtime_) {
+          if (v->runtime_ != nullptr) {
             g_object_unref(v->runtime_);
             v->runtime_ = nullptr;
           }
@@ -1632,6 +1651,7 @@ class MapView {
   std::mutex camera_mutex_;
   std::array<double, 5> camera_{};
   bool has_camera_ = false;
+  std::array<double, 4> padding_{};  // the map's padding; view thread
   std::map<std::string, StyleImage> images_by_name_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};

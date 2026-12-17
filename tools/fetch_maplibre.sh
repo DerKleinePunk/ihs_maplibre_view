@@ -5,7 +5,7 @@
 #
 #   tools/fetch_maplibre.sh arm64|x64
 #
-# Probe branch: upstream v0.202612.3, whose C library is mln-rs (the Rust
+# Upstream v0.202612.5, whose C library is mln-rs (the Rust
 # rewrite of MapLibre Native) instead of the C++ engine. It goes to
 # third_party/maplibre-mln-rs/<arch>/, so the pinned C++ build of main stays
 # untouched; pass -DMLN_DIR=<that dir> to cmake.
@@ -14,23 +14,23 @@
 # committed.
 set -eu
 
-VERSION=v0.202612.3
+VERSION=v0.202612.5
 BASE=https://github.com/maplibre/maplibre-native-ffi/releases/download/$VERSION
 
 arch=${1:?usage: $0 arm64|x64}
 case $arch in
   arm64)
-    C_SUM=2cf3d1d05ebaf0def23a041cd55015bbdf2253b03eabd261cc09546e8dd5ac63
-    G_SUM=dfb9e793fb2086b8b962512f9112e9bb023f25bfe761c83d968a756453b0c305 ;;
+    C_SUM=8e57cbd387e9a4d90013ef176e5058eccde7d13ab355b734562463a2f998ffba
+    G_SUM=cb3566e4c3c665d656429d86de6155b35756eac31c9c3c6518ba325e7662a88f ;;
   x64)
-    C_SUM=4d9e9e393a54220768dc5ea44e4c747cabb46aa3edf9ac414668e4c3de187fef
-    G_SUM=3a8e2ba1f2da34dceb8b9a36f0679decfa35506493884f806e733ce97d2b247c ;;
+    C_SUM=026ec83ebbc60e524801a36be8bd8fdaa6e336cfd296f21774dadb5ce354ebbb
+    G_SUM=af53941e5dbe89458e40784545967eaf9e457ff16b83cec28a30430403331376 ;;
   *) echo "unknown architecture: $arch" >&2; exit 2 ;;
 esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/third_party/maplibre-mln-rs/$arch
-dl=$root/third_party/maplibre-mln-rs/download
+dl=$root/third_party/maplibre-mln-rs/download/$VERSION
 mkdir -p "$out" "$dl"
 
 fetch() {
