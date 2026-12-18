@@ -349,6 +349,7 @@ class _ViewController extends PlatformViewController {
   /// Size in physical pixels, as last sent to the shell.
   Size size;
   bool _created = false;
+  bool _disposed = false;
   Future<void>? _creation;
 
   @override
@@ -374,7 +375,7 @@ class _ViewController extends PlatformViewController {
     _created = true;
     _sent = sent;
     // The layout may have changed while the view was being created.
-    if (size != sent) await _sendSize();
+    if (!_disposed && size != sent) await _sendSize();
   }
 
   Size? _sent;
@@ -382,7 +383,7 @@ class _ViewController extends PlatformViewController {
   /// Sends a new size; the native view renders at it (IhsPvCallbacks.resize).
   Future<void> resize(Size physical) async {
     size = physical;
-    if (_created) await _sendSize();
+    if (_created && !_disposed) await _sendSize();
   }
 
   Future<void> _sendSize() async {
@@ -402,8 +403,20 @@ class _ViewController extends PlatformViewController {
   @override
   Future<void> clearFocus() async {}
 
+  /// Also while `create` is still on its way: the native view exists once
+  /// it returns and would otherwise live (and keep its map key) until the
+  /// process ends (#3).
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    final creation = _creation;
+    if (creation == null) return;
+    try {
+      await creation;
+    } on Object {
+      return; // never created
+    }
     if (!_created) return;
     await SystemChannels.platform_views.invokeMethod<void>('dispose', {
       'id': id,

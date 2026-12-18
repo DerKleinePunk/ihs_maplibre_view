@@ -7,6 +7,9 @@
   (also below the pan slop), a pinch with its scale. A short drag or a
   double tap is no longer missed when the host has a tap recognizer of its
   own (#2). Hosts read the camera with `getCamera` after the end.
+- A view disposed while `create` was still on its way is now disposed once
+  the shell answers, instead of living on with its map key until the process
+  ends (#3).
 
 ## 0.2.1
 

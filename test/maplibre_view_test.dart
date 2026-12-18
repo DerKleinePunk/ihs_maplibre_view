@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -350,6 +351,42 @@ void main() {
       expect(phases.where((p) => p == GesturePhase.end), hasLength(1));
       expect(phases.last, GesturePhase.end);
     });
+  });
+
+  testWidgets('disposed while create is on its way: dispose follows (#3)', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final created = Completer<void>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform_views,
+      (call) async {
+        calls.add(call.method);
+        if (call.method == 'create') await created.future;
+        return null;
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 50,
+          longitude: 8,
+          api: FakeApi(),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(calls, ['create']);
+
+    // The page goes before the shell answered.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    await tester.pump();
+    expect(calls, ['create'], reason: 'nothing to dispose yet');
+
+    created.complete();
+    await tester.pumpAndSettle();
+    expect(calls, ['create', 'dispose']);
   });
 
   testWidgets('creates the view and turns a drag into camera deltas', (
