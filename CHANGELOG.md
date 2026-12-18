@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- MapLibre Native from maplibre-native-ffi v0.202612.5, whose C library is
+  mln-rs (the Rust rewrite), instead of the C++ engine and our fork of it.
+  `tools/fetch_maplibre.sh` unpacks it into `third_party/maplibre-mln-rs/<arch>`.
+  With pointer input (`MaplibreNativeApi.pointerInput`) MapLibre's own gesture
+  recognizer moves the camera from raw pointers.
 - With pointer input, `onGesture` follows the fingers: begin with the first
   finger down, end with the last one up, a one-finger move as it happens
   (also below the pan slop), a pinch with its scale. A short drag or a
