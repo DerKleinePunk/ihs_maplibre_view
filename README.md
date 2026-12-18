@@ -45,15 +45,15 @@ Under WSLg (wayland-egl, Mesa d3d12 on an RTX A2000) the EGLImage path shows 13â
 
 ## Building
 
-MapLibre Native comes as the prebuilt packages of a pinned maplibre-native-ffi release, checked by
-SHA-256 and not committed. The C library is taken from our fork's release
-[v0.202611.0-carnine.1](https://github.com/DerKleinePunk/maplibre-native-ffi/releases/tag/v0.202611.0-carnine.1):
-upstream v0.202611.0 plus one fix that stops MapLibre's uniform buffer pool from growing without
-bound on the Raspberry Pi 4 ([issue](https://github.com/DerKleinePunk/maplibre-native-ffi/issues/1)).
-The GObject binding is upstream's.
+MapLibre Native comes as the prebuilt packages of a pinned
+[maplibre-native-ffi](https://github.com/maplibre/maplibre-native-ffi) release, v0.202612.5,
+checked by SHA-256 and not committed. Its C library is mln-rs, the Rust rewrite of MapLibre
+Native; it replaced the C++ engine and our fork of it (see CHANGELOG). On the Raspberry Pi 4 a
+4 h 45 min run kept RSS flat at about 210 MB with the same frame rate as before.
 
 ```sh
-tools/fetch_maplibre.sh arm64   # or x64
+tools/fetch_maplibre.sh arm64   # or x64; unpacks into third_party/maplibre-mln-rs/<arch>,
+                                # where cmake looks by default (override with -DMLN_DIR)
 ```
 
 Plugin, against the ivi-homescreen build directory that emb (emb_cli) reports, like video_grabber
