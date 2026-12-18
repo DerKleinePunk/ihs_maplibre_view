@@ -335,6 +335,29 @@ void main() {
       ]);
     });
 
+    testWidgets('a pinch reports no pan when one finger lifts first', (
+      tester,
+    ) async {
+      await pump(tester);
+      final c = tester.getCenter(find.byType(MaplibreView));
+      final a = await tester.startGesture(c - const Offset(60, 0));
+      final b = await tester.startGesture(c + const Offset(60, 0), pointer: 7);
+      for (var i = 0; i < 10; i++) {
+        await a.moveBy(const Offset(-10, 0));
+        await b.moveBy(const Offset(10, 0));
+      }
+      await a.up();
+      await b.moveBy(const Offset(1, 0));
+      await b.up();
+      await tester.pumpAndSettle();
+
+      // Spread symmetrically: the focal point stays (it swings by half a
+      // step per event, one finger at a time, and back). When a finger
+      // lifts, the focal point jumps to the other one; that is no pan.
+      final pan = steps.fold<Offset>(Offset.zero, (sum, s) => sum + s.$2);
+      expect(pan.distance, lessThan(8));
+    });
+
     testWidgets('two fingers: one begin, one end', (tester) async {
       await pump(tester);
       final c = tester.getCenter(find.byType(MaplibreView));
