@@ -12,6 +12,9 @@ const String maplibreViewType = 'local_map/maplibre';
 /// Gesture phases of [MaplibreNativeApi.gesture].
 enum GesturePhase { none, begin, update, end }
 
+/// Pointer phases of [MaplibreNativeApi.pointer].
+enum PointerPhase { down, move, up, cancel }
+
 /// Frame counters of one view, see [MaplibreNativeApi.stats].
 @immutable
 class ViewStats {
@@ -154,6 +157,24 @@ abstract class MaplibreNativeApi {
     double velocityY = 0,
   });
 
+  /// Whether the library takes raw pointers ([pointer], since 0.3.0). Then
+  /// MapLibre's own gesture recognizer moves the camera, and [gesture] is only
+  /// needed for steps a host makes itself, such as zoom buttons.
+  bool get pointerInput => false;
+
+  /// One pointer event for MapLibre's gesture recognizer: [pointer] names a
+  /// finger or the mouse for its whole press, ([x], [y]) is in logical pixels
+  /// of the view. false if the view is gone or the library has no pointer
+  /// input.
+  bool pointer(
+    int viewId,
+    PointerPhase phase,
+    int pointer,
+    double x,
+    double y, {
+    bool touch = true,
+  }) => false;
+
   /// Frame counters, or null if the view does not exist.
   ViewStats? stats(int viewId);
 
@@ -199,6 +220,16 @@ typedef _GestureDart =
     int Function(int, int, double, double, double, double, double);
 typedef _GestureEndC = ffi.Int32 Function(ffi.Int32, ffi.Double, ffi.Double);
 typedef _GestureEndDart = int Function(int, double, double);
+typedef _PointerC =
+    ffi.Int32 Function(
+      ffi.Int32,
+      ffi.Int32,
+      ffi.Uint32,
+      ffi.Double,
+      ffi.Double,
+      ffi.Int32,
+    );
+typedef _PointerDart = int Function(int, int, int, double, double, int);
 typedef _StatsC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint64>);
 typedef _StatsDart = int Function(int, ffi.Pointer<ffi.Uint64>);
 typedef _CameraPaddedC =
@@ -267,6 +298,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _CameraDart? _camera;
   _GestureDart? _gesture;
   _GestureEndDart? _gestureEnd;
+  _PointerDart? _pointer;
   _StatsDart? _stats;
   _StateDart? _state;
   _CameraPaddedDart? _cameraPadded;
@@ -310,6 +342,10 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
         _gestureEnd = lib.lookupFunction<_GestureEndC, _GestureEndDart>(
           'mlv_gesture_end',
         );
+      }
+      // Since 0.3.0: MapLibre's gesture recognizer takes raw pointers.
+      if (lib.providesSymbol('mlv_pointer')) {
+        _pointer = lib.lookupFunction<_PointerC, _PointerDart>('mlv_pointer');
       }
       _stats = lib.lookupFunction<_StatsC, _StatsDart>('mlv_stats');
       _state = lib.lookupFunction<_StateC, _StateDart>('mlv_state');
@@ -386,6 +422,29 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
             -1) ==
         0;
   }
+
+  @override
+  bool get pointerInput => _pointer != null;
+
+  @override
+  bool pointer(
+    int viewId,
+    PointerPhase phase,
+    int pointer,
+    double x,
+    double y, {
+    bool touch = true,
+  }) =>
+      (_pointer?.call(
+            viewId,
+            phase.index,
+            pointer & 0xffffffff,
+            x,
+            y,
+            touch ? 1 : 0,
+          ) ??
+          -1) ==
+      0;
 
   @override
   ViewStats? stats(int viewId) {

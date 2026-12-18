@@ -4,6 +4,7 @@ build-*/
 native/build*/
 # MapLibre packages from tools/fetch_maplibre.sh (not committed)
 third_party/maplibre/
+third_party/maplibre-mln-rs/
 # Dart / Flutter
 .dart_tool/
 .packages

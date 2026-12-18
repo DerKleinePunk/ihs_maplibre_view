@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -6,9 +7,26 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ihs_maplibre_view/ihs_maplibre_view.dart';
 
 class FakeApi implements MaplibreNativeApi {
-  FakeApi({this.loads = true});
+  FakeApi({this.loads = true, this.pointerInput = false});
 
   final bool loads;
+
+  @override
+  final bool pointerInput;
+
+  @override
+  bool pointer(
+    int viewId,
+    PointerPhase phase,
+    int pointer,
+    double x,
+    double y, {
+    bool touch = true,
+  }) {
+    calls.add('pointer $viewId ${phase.name}');
+    return pointerInput;
+  }
+
   ViewStatus nextStatus = const ViewStatus(MapPhase.starting);
   final List<String> calls = [];
 
@@ -196,6 +214,202 @@ void main() {
     );
     expect(find.text('no map'), findsOneWidget);
     expect(api.calls, ['register']);
+  });
+
+  test('encodeCreationParams writes the gesture settings only when set', () {
+    String text({bool pinchPan = true, bool zoomAtCenter = false}) =>
+        utf8.decode(
+          encodeCreationParams(
+            styleUrl: 'file:///s.json',
+            latitude: 1,
+            longitude: 2,
+            zoom: 3,
+            pinchPan: pinchPan,
+            zoomAtCenter: zoomAtCenter,
+          ),
+        );
+    expect(text(), isNot(contains('pinch_pan')));
+    expect(text(), isNot(contains('zoom_anchor')));
+    final set = text(pinchPan: false, zoomAtCenter: true);
+    expect(set, contains('pinch_pan=0\n'));
+    expect(set, contains('zoom_anchor=center\n'));
+  });
+
+  testWidgets('with pointer input the pointers go to MapLibre, no deltas', (
+    tester,
+  ) async {
+    mockPlatformViews(tester);
+    final api = FakeApi(pointerInput: true);
+    int? viewId;
+    final phases = <GesturePhase>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 50,
+          longitude: 8,
+          api: api,
+          onCreated: (id) => viewId = id,
+          onGesture: (phase, pan, scale) => phases.add(phase),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(viewId, isNotNull);
+
+    await tester.drag(find.byType(MaplibreView), const Offset(40, 0));
+    await tester.pumpAndSettle();
+
+    final pointers = api.calls.where((c) => c.startsWith('pointer ')).toList();
+    expect(pointers.first, 'pointer $viewId down');
+    expect(pointers, contains('pointer $viewId move'));
+    expect(pointers.last, 'pointer $viewId up');
+    // MapLibre moves the camera itself: no camera deltas from Flutter ...
+    expect(api.calls.where((c) => c.startsWith('gesture ')), isEmpty);
+    // ... but the host still hears about the gesture.
+    expect(phases.first, GesturePhase.begin);
+    expect(phases, contains(GesturePhase.update));
+    expect(phases.last, GesturePhase.end);
+  });
+
+  group('pointer input: begin and end follow the fingers (#2)', () {
+    late FakeApi api;
+    late List<(GesturePhase, Offset)> steps;
+
+    Future<void> pump(WidgetTester tester) async {
+      mockPlatformViews(tester);
+      api = FakeApi(pointerInput: true);
+      steps = [];
+      // A host with a tap handler (clear a highlight): its recognizer in the
+      // arena makes the scale recognizer wait for the pan slop.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GestureDetector(
+            onTap: () {},
+            child: MaplibreView(
+              styleUrl: 'file:///s.json',
+              latitude: 50,
+              longitude: 8,
+              api: api,
+              onGesture: (phase, pan, scale) => steps.add((phase, pan)),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a short drag below the pan slop is reported', (tester) async {
+      await pump(tester);
+      final g = await tester.startGesture(
+        tester.getCenter(find.byType(MaplibreView)),
+      );
+      await g.moveBy(const Offset(3, 0));
+      await g.moveBy(const Offset(3, 0));
+      await g.up();
+      await tester.pumpAndSettle();
+
+      expect(steps.map((s) => s.$1), [
+        GesturePhase.begin,
+        GesturePhase.update,
+        GesturePhase.update,
+        GesturePhase.end,
+      ]);
+      final pan = steps.fold<double>(0, (sum, s) => sum + s.$2.dx);
+      expect(pan, 6);
+    });
+
+    testWidgets('a double tap is two gestures', (tester) async {
+      await pump(tester);
+      final at = tester.getCenter(find.byType(MaplibreView));
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tapAt(at);
+      await tester.pumpAndSettle();
+
+      expect(steps.map((s) => s.$1), [
+        GesturePhase.begin,
+        GesturePhase.end,
+        GesturePhase.begin,
+        GesturePhase.end,
+      ]);
+    });
+
+    testWidgets('a pinch reports no pan when one finger lifts first', (
+      tester,
+    ) async {
+      await pump(tester);
+      final c = tester.getCenter(find.byType(MaplibreView));
+      final a = await tester.startGesture(c - const Offset(60, 0));
+      final b = await tester.startGesture(c + const Offset(60, 0), pointer: 7);
+      for (var i = 0; i < 10; i++) {
+        await a.moveBy(const Offset(-10, 0));
+        await b.moveBy(const Offset(10, 0));
+      }
+      await a.up();
+      await b.moveBy(const Offset(1, 0));
+      await b.up();
+      await tester.pumpAndSettle();
+
+      // Spread symmetrically: the focal point stays (it swings by half a
+      // step per event, one finger at a time, and back). When a finger
+      // lifts, the focal point jumps to the other one; that is no pan.
+      final pan = steps.fold<Offset>(Offset.zero, (sum, s) => sum + s.$2);
+      expect(pan.distance, lessThan(8));
+    });
+
+    testWidgets('two fingers: one begin, one end', (tester) async {
+      await pump(tester);
+      final c = tester.getCenter(find.byType(MaplibreView));
+      final a = await tester.startGesture(c - const Offset(40, 0));
+      final b = await tester.startGesture(c + const Offset(40, 0), pointer: 7);
+      await a.moveBy(const Offset(-20, 0));
+      await b.moveBy(const Offset(20, 0));
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+
+      final phases = steps.map((s) => s.$1).toList();
+      expect(phases.where((p) => p == GesturePhase.begin), hasLength(1));
+      expect(phases.where((p) => p == GesturePhase.end), hasLength(1));
+      expect(phases.last, GesturePhase.end);
+    });
+  });
+
+  testWidgets('disposed while create is on its way: dispose follows (#3)', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final created = Completer<void>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform_views,
+      (call) async {
+        calls.add(call.method);
+        if (call.method == 'create') await created.future;
+        return null;
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 50,
+          longitude: 8,
+          api: FakeApi(),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(calls, ['create']);
+
+    // The page goes before the shell answered.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    await tester.pump();
+    expect(calls, ['create'], reason: 'nothing to dispose yet');
+
+    created.complete();
+    await tester.pumpAndSettle();
+    expect(calls, ['create', 'dispose']);
   });
 
   testWidgets('creates the view and turns a drag into camera deltas', (

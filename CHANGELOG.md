@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- With pointer input, `onGesture` follows the fingers: begin with the first
+  finger down, end with the last one up, a one-finger move as it happens
+  (also below the pan slop), a pinch with its scale. A short drag or a
+  double tap is no longer missed when the host has a tap recognizer of its
+  own (#2). Hosts read the camera with `getCamera` after the end.
+- A view disposed while `create` was still on its way is now disposed once
+  the shell answers, instead of living on with its map key until the process
+  ends (#3).
+- GeoJSON source data is kept per source and set again after every style
+  load, like the style images. Data sent before the style was loaded (right
+  after `onCreated`, or after a day/night style change) is no longer lost
+  (#5).
+
 ## 0.2.1
 
 - `tools/fetch_maplibre.sh` takes `libmaplibre-native-c.so` from

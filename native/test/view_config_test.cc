@@ -142,6 +142,22 @@ int main() {
           "negative keep_ms");
     Check(mlv::ParseConfig(nullptr, 0).key.empty(), "no key by default");
   }
+  {
+    auto parse = [](const char* text) {
+      return mlv::ParseConfig(reinterpret_cast<const uint8_t*>(text),
+                              std::strlen(text));
+    };
+    const auto d = mlv::ParseConfig(nullptr, 0);
+    Check(d.pinch_pan && !d.zoom_at_center,
+          "gestures: two fingers pan, zoom at the fingers by default");
+    const auto c = parse("pinch_pan=0\nzoom_anchor=center\n");
+    Check(!c.pinch_pan && c.zoom_at_center, "pinch_pan=0, zoom_anchor=center");
+    const auto f = parse("pinch_pan=1\nzoom_anchor=focal\n");
+    Check(f.pinch_pan && !f.zoom_at_center, "pinch_pan=1, zoom_anchor=focal");
+    const auto bad = parse("pinch_pan=no\nzoom_anchor=middle\n");
+    Check(bad.pinch_pan && !bad.zoom_at_center,
+          "unknown gesture values keep the defaults");
+  }
   if (g_failures == 0) {
     std::printf("view_config_test: ok\n");
   }

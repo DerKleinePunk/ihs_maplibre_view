@@ -20,6 +20,8 @@ Uint8List encodeCreationParams({
   required double zoom,
   String? mapKey,
   Duration keepAlive = const Duration(minutes: 5),
+  bool pinchPan = true,
+  bool zoomAtCenter = false,
 }) {
   final lines = [
     'style=${styleUrl.replaceAll('\n', '')}',
@@ -30,6 +32,8 @@ Uint8List encodeCreationParams({
       'key=${mapKey.replaceAll('\n', '')}',
       'keep_ms=${keepAlive.inMilliseconds}',
     ],
+    if (!pinchPan) 'pinch_pan=0',
+    if (zoomAtCenter) 'zoom_anchor=center',
   ];
   return Uint8List.fromList(utf8.encode('${lines.join('\n')}\n'));
 }
@@ -53,6 +57,8 @@ class MaplibreView extends StatefulWidget {
     this.onError,
     this.onGesture,
     this.enableGestures = true,
+    this.pinchPan = true,
+    this.zoomAtCenter = false,
     this.unavailable = const SizedBox.shrink(),
   });
 
@@ -85,14 +91,34 @@ class MaplibreView extends StatefulWidget {
   /// shown from then on, so a host can fall back to another map.
   final ValueChanged<String>? onError;
 
-  /// Called for each gesture step the map applies: [GesturePhase.begin],
-  /// then updates with the pan in view pixels and the scale factor of this
-  /// step (1 = none), then [GesturePhase.end]. Lets a host end a follow mode
-  /// on a drag or keep track of the zoom (log2 of the scale product).
+  /// Called for each gesture step: [GesturePhase.begin], then updates with
+  /// the pan in view pixels and the scale factor of this step (1 = none),
+  /// then [GesturePhase.end]. Lets a host end a follow mode on a drag.
+  ///
+  /// With pointer input ([MaplibreNativeApi.pointerInput]) MapLibre moves the
+  /// camera itself: begin comes with the first finger down and end with the
+  /// last one up, a one-finger move is reported as it happens (also below
+  /// Flutter's pan slop), a pinch with its scale. Double-tap zoom and the
+  /// glide after a fling are MapLibre's own: their values are not reported.
+  /// A host that needs the camera reads it with
+  /// [MaplibreNativeApi.getCamera] after [GesturePhase.end] (and again after
+  /// a glide), instead of adding up the reported scales.
   final void Function(GesturePhase phase, Offset pan, double scale)? onGesture;
 
-  /// Pan and pinch move the map (handled in Flutter, sent as camera deltas).
+  /// Pan and pinch move the map. With a library that takes raw pointers
+  /// ([MaplibreNativeApi.pointerInput]) MapLibre's gesture recognizer does it,
+  /// with its own glide and double-tap zoom; otherwise Flutter recognizes the
+  /// gestures and sends camera deltas. [onGesture] reports them either way.
   final bool enableGestures;
+
+  /// Two fingers that move together pan the map. false: they only zoom.
+  /// Needs a library with pointer input.
+  final bool pinchPan;
+
+  /// A pinch zooms around the camera's center (with padding, where the
+  /// camera's focus places it) instead of the point between the fingers.
+  /// Needs a library with pointer input.
+  final bool zoomAtCenter;
 
   /// Shown instead of the map when the native library could not be loaded,
   /// the view could not be created, or the map failed (see [onError]).
@@ -113,6 +139,9 @@ class _MaplibreViewState extends State<MaplibreView> {
   String? _failure;
   Offset? _lastFocal;
   double _lastScale = 1;
+
+  /// Fingers down on the pointer path; begin and end follow them.
+  final Set<int> _pointersDown = <int>{};
 
   /// How often the native phase is polled until the style has loaded.
   static const _statusPeriod = Duration(milliseconds: 250);
@@ -154,10 +183,46 @@ class _MaplibreViewState extends State<MaplibreView> {
     });
   }
 
+  void _onPointer(PointerPhase phase, PointerEvent e) {
+    switch (phase) {
+      case PointerPhase.down:
+        if (_pointersDown.isEmpty) {
+          widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
+        }
+        _pointersDown.add(e.pointer);
+      case PointerPhase.move:
+        // One finger: the map moves with it from the first pixel. Two:
+        // the scale recognizer reports the pinch.
+        if (_pointersDown.length == 1 && e.delta != Offset.zero) {
+          widget.onGesture?.call(GesturePhase.update, e.delta, 1);
+        }
+      case PointerPhase.up:
+      case PointerPhase.cancel:
+        if (_pointersDown.remove(e.pointer) && _pointersDown.isEmpty) {
+          widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
+        }
+    }
+    _sendPointer(phase, e);
+  }
+
+  void _sendPointer(PointerPhase phase, PointerEvent e) {
+    final id = _viewId;
+    if (id == null) return;
+    _api.pointer(
+      id,
+      phase,
+      e.pointer,
+      e.localPosition.dx,
+      e.localPosition.dy,
+      touch: e.kind != PointerDeviceKind.mouse,
+    );
+  }
+
   void _onScaleStart(ScaleStartDetails d) {
     _lastFocal = d.localFocalPoint;
     _lastScale = 1;
     final id = _viewId;
+    if (_api.pointerInput) return; // begin came with the first finger
     if (id != null) _api.gesture(id, GesturePhase.begin);
     widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
   }
@@ -169,15 +234,24 @@ class _MaplibreViewState extends State<MaplibreView> {
     final scale = _lastScale == 0 ? 1.0 : d.scale / _lastScale;
     _lastFocal = d.localFocalPoint;
     _lastScale = d.scale;
-    _api.gesture(
-      id,
-      GesturePhase.update,
-      dx: delta.dx,
-      dy: delta.dy,
-      scale: scale,
-      anchorX: d.localFocalPoint.dx,
-      anchorY: d.localFocalPoint.dy,
-    );
+    if (!_api.pointerInput) {
+      _api.gesture(
+        id,
+        GesturePhase.update,
+        dx: delta.dx,
+        dy: delta.dy,
+        scale: scale,
+        anchorX: d.localFocalPoint.dx,
+        anchorY: d.localFocalPoint.dy,
+      );
+    }
+    if (_api.pointerInput) {
+      // The one-finger pan came from the pointers already.
+      if (_pointersDown.length > 1) {
+        widget.onGesture?.call(GesturePhase.update, delta, scale);
+      }
+      return;
+    }
     widget.onGesture?.call(GesturePhase.update, delta, scale);
   }
 
@@ -186,6 +260,7 @@ class _MaplibreViewState extends State<MaplibreView> {
     // The content follows the finger: its release speed lets the map glide
     // out, as flutter_map does.
     final v = d.velocity.pixelsPerSecond;
+    if (_api.pointerInput) return; // end comes with the last finger up
     if (id != null) {
       _api.gesture(id, GesturePhase.end, velocityX: v.dx, velocityY: v.dy);
     }
@@ -222,6 +297,8 @@ class _MaplibreViewState extends State<MaplibreView> {
                 zoom: widget.zoom,
                 mapKey: widget.mapKey,
                 keepAlive: widget.keepAlive,
+                pinchPan: widget.pinchPan,
+                zoomAtCenter: widget.zoomAtCenter,
               ),
               size: physical,
             );
@@ -241,12 +318,22 @@ class _MaplibreViewState extends State<MaplibreView> {
       },
     );
     if (!widget.enableGestures) return view;
-    return GestureDetector(
+    final detector = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onScaleStart: _onScaleStart,
       onScaleUpdate: _onScaleUpdate,
       onScaleEnd: _onScaleEnd,
       child: view,
+    );
+    if (!_api.pointerInput) return detector;
+    // MapLibre recognizes the gestures from the raw pointers; the detector
+    // above only reports them to [MaplibreView.onGesture].
+    return Listener(
+      onPointerDown: (e) => _onPointer(PointerPhase.down, e),
+      onPointerMove: (e) => _onPointer(PointerPhase.move, e),
+      onPointerUp: (e) => _onPointer(PointerPhase.up, e),
+      onPointerCancel: (e) => _onPointer(PointerPhase.cancel, e),
+      child: detector,
     );
   }
 }
@@ -262,6 +349,7 @@ class _ViewController extends PlatformViewController {
   /// Size in physical pixels, as last sent to the shell.
   Size size;
   bool _created = false;
+  bool _disposed = false;
   Future<void>? _creation;
 
   @override
@@ -287,7 +375,7 @@ class _ViewController extends PlatformViewController {
     _created = true;
     _sent = sent;
     // The layout may have changed while the view was being created.
-    if (size != sent) await _sendSize();
+    if (!_disposed && size != sent) await _sendSize();
   }
 
   Size? _sent;
@@ -295,7 +383,7 @@ class _ViewController extends PlatformViewController {
   /// Sends a new size; the native view renders at it (IhsPvCallbacks.resize).
   Future<void> resize(Size physical) async {
     size = physical;
-    if (_created) await _sendSize();
+    if (_created && !_disposed) await _sendSize();
   }
 
   Future<void> _sendSize() async {
@@ -315,8 +403,20 @@ class _ViewController extends PlatformViewController {
   @override
   Future<void> clearFocus() async {}
 
+  /// Also while `create` is still on its way: the native view exists once
+  /// it returns and would otherwise live (and keep its map key) until the
+  /// process ends (#3).
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    final creation = _creation;
+    if (creation == null) return;
+    try {
+      await creation;
+    } on Object {
+      return; // never created
+    }
     if (!_created) return;
     await SystemChannels.platform_views.invokeMethod<void>('dispose', {
       'id': id,

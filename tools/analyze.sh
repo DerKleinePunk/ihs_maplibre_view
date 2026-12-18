@@ -19,7 +19,7 @@
 #                   ihs/ihs_export.h; without it a generic one is written
 #                   to the analysis directory (it only defines IHS_EXPORT)
 #   MLN_DIR         optional: MapLibre packages (default:
-#                   third_party/maplibre/x64, see tools/fetch_maplibre.sh)
+#                   third_party/maplibre-mln-rs/x64, see tools/fetch_maplibre.sh)
 # Without IHS_SOURCE_DIR the plugin is skipped with a note; with
 # REQUIRE_PLUGIN=1 (CI) that is an error instead.
 set -euo pipefail
@@ -32,7 +32,7 @@ CLANG_FORMAT=${CLANG_FORMAT:-clang-format}
 CPPCHECK=${CPPCHECK:-cppcheck}
 CXX=${CXX:-c++}
 BUILD=${BUILD:-build/analyze}
-MLN_DIR=${MLN_DIR:-third_party/maplibre/x64}
+MLN_DIR=${MLN_DIR:-third_party/maplibre-mln-rs/x64}
 
 step() { printf '\n== %s\n' "$*"; }
 
