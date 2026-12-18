@@ -406,7 +406,17 @@ class MapView {
     g_object_unref(img);
   }
 
+  // Kept like the style images and set again after every style load: data
+  // sent before the style had its sources (status still starting, or right
+  // after a style change such as day and night) was lost without a word (#5).
   void SetGeoJson(const std::string& source, const std::string& data) {
+    geo_json_by_source_[source] = data;
+    if (style_loaded_) {
+      ApplyGeoJson(source, geo_json_by_source_[source]);
+    }
+  }
+
+  void ApplyGeoJson(const std::string& source, const std::string& data) {
     if (map_ == nullptr) {
       return;
     }
@@ -676,6 +686,9 @@ class MapView {
         style_loaded_ = true;
         for (const auto& [name, im] : images_by_name_) {
           ApplyStyleImage(name, im);
+        }
+        for (const auto& [source, data] : geo_json_by_source_) {
+          ApplyGeoJson(source, data);
         }
         int expected = static_cast<int>(ViewState::kStarting);
         state_.compare_exchange_strong(expected,
@@ -1811,6 +1824,7 @@ class MapView {
   GSource* gesture_tick_ = nullptr;
   static constexpr double kGestureFrameMs = 16;
   std::map<std::string, StyleImage> images_by_name_;
+  std::map<std::string, std::string> geo_json_by_source_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
   std::mutex error_mutex_;
