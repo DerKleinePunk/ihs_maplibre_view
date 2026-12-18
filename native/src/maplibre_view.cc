@@ -233,6 +233,11 @@ class MapView {
     std::scoped_lock const lock(error_mutex_);
     return error_;
   }
+  // Style loads so far: counts up after the style's images and GeoJSON data
+  // were set again (#5).
+  [[nodiscard]] int64_t style_generation() const {
+    return style_generation_.load();
+  }
 
   // New size in physical pixels, on the view's thread.
   void Resize(uint32_t w, uint32_t h) {
@@ -355,7 +360,9 @@ class MapView {
     style_loaded_ = false;
     MaplibreNativeFfiJsonDocument* doc =
         maplibre_native_ffi_json_document_new_text(json.c_str());
-    maplibre_native_ffi_map_set_style_async(map_, doc, nullptr, nullptr);
+    maplibre_native_ffi_map_set_style_async(
+        map_, doc, &CommandDone<maplibre_native_ffi_map_set_style_finish>,
+        new CommandCtx{this, "set style"});
     maplibre_native_ffi_json_document_free(doc);
   }
 
@@ -363,10 +370,46 @@ class MapView {
     if (map_ == nullptr) {
       return;
     }
+    style_loaded_ = false;
     MaplibreNativeFfiJsonDocument* doc =
         maplibre_native_ffi_json_document_new_url(url.c_str());
-    maplibre_native_ffi_map_set_style_async(map_, doc, nullptr, nullptr);
+    maplibre_native_ffi_map_set_style_async(
+        map_, doc, &CommandDone<maplibre_native_ffi_map_set_style_finish>,
+        new CommandCtx{this, "set style"});
     maplibre_native_ffi_json_document_free(doc);
+  }
+
+  // Finish callback of a map command: a failure is logged and becomes the
+  // view's last error (the phase stays), instead of vanishing (#5). A style
+  // load that another one replaced reports CANCELLED; that is no error.
+  struct CommandCtx {
+    MapView* v;
+    std::string what;
+  };
+  using FinishFn = MaplibreNativeFfiCommandCompletion* (*)(
+      MaplibreNativeFfiMap*, GAsyncResult*, GError**);
+  template <FinishFn finish>
+  static void CommandDone(GObject* obj, GAsyncResult* res, gpointer data) {
+    auto* c = static_cast<CommandCtx*>(data);
+    GError* err = nullptr;
+    MaplibreNativeFfiCommandCompletion* done =
+        finish(MAPLIBRE_NATIVE_FFI_MAP(obj), res, &err);
+    if (done != nullptr) {
+      maplibre_native_ffi_command_completion_free(done);
+    } else if (err != nullptr &&
+               !g_error_matches(err, MAPLIBRE_NATIVE_FFI_ERROR,
+                                MAPLIBRE_NATIVE_FFI_ERROR_CANCELLED)) {
+      c->v->CommandFailed(c->what, err->message);
+    }
+    g_clear_error(&err);
+    delete c;
+  }
+
+  void CommandFailed(const std::string& what, const char* message) {
+    const std::string text =
+        what + ": " + ((message != nullptr) ? message : "?");
+    std::fprintf(stderr, "[maplibre_view] view %d: %s\n", id_, text.c_str());
+    SetError(text);
   }
 
   // Premultiplied RGBA, kept so it is set again after every style load.
@@ -400,8 +443,10 @@ class MapView {
         maplibre_native_ffi_style_image_options_new();
     maplibre_native_ffi_style_image_options_set_pixel_ratio(opts,
                                                             im.pixel_ratio);
-    maplibre_native_ffi_map_set_style_image_async(map_, name.c_str(), img, opts,
-                                                  nullptr, nullptr);
+    maplibre_native_ffi_map_set_style_image_async(
+        map_, name.c_str(), img, opts,
+        &CommandDone<maplibre_native_ffi_map_set_style_image_finish>,
+        new CommandCtx{this, "style image " + name});
     g_object_unref(opts);
     g_object_unref(img);
   }
@@ -423,7 +468,9 @@ class MapView {
     MaplibreNativeFfiJsonDocument* doc =
         maplibre_native_ffi_json_document_new_text(data.c_str());
     maplibre_native_ffi_map_set_geo_json_source_data_async(
-        map_, source.c_str(), doc, nullptr, nullptr);
+        map_, source.c_str(), doc,
+        &CommandDone<maplibre_native_ffi_map_set_geo_json_source_data_finish>,
+        new CommandCtx{this, "GeoJSON " + source});
     maplibre_native_ffi_json_document_free(doc);
   }
 
@@ -690,6 +737,9 @@ class MapView {
         for (const auto& [source, data] : geo_json_by_source_) {
           ApplyGeoJson(source, data);
         }
+        const int64_t gen = style_generation_.fetch_add(1) + 1;
+        std::fprintf(stderr, "[maplibre_view] view %d: style loaded (%lld)\n",
+                     id_, static_cast<long long>(gen));
         int expected = static_cast<int>(ViewState::kStarting);
         state_.compare_exchange_strong(expected,
                                        static_cast<int>(ViewState::kReady));
@@ -1827,6 +1877,7 @@ class MapView {
   std::map<std::string, std::string> geo_json_by_source_;
   GSource* teardown_guard_ = nullptr;
   std::atomic<int> state_{static_cast<int>(ViewState::kStarting)};
+  std::atomic<int64_t> style_generation_{0};
   std::mutex error_mutex_;
   std::string error_;
   std::atomic<bool> suspended_{false};
@@ -2233,6 +2284,19 @@ __attribute__((visibility("default"))) int mlv_state(int32_t id, char* buf,
     }
   });
   return state;
+}
+
+// Since 0.3.0: how often the style has loaded, to @out. Counts up after every
+// style load, the first one included, once the kept style images and GeoJSON
+// data were set again; a host that adds more after a style change waits for
+// it to change. -1 if the view does not exist.
+__attribute__((visibility("default"))) int mlv_style_generation(int32_t id,
+                                                                int64_t* out) {
+  if (out == nullptr) {
+    return -1;
+  }
+  return mlv::WithView(id,
+                       [=](mlv::MapView* v) { *out = v->style_generation(); });
 }
 
 }  // extern "C"

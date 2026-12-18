@@ -19,6 +19,13 @@
   load, like the style images. Data sent before the style was loaded (right
   after `onCreated`, or after a day/night style change) is no longer lost
   (#5).
+- `ViewStatus.styleGeneration` counts the style loads (native
+  `mlv_style_generation`), and `MaplibreView.onStyleLoaded` reports each one,
+  also a reload after `setStyleJson` while the phase stays ready. Failed style,
+  style image and GeoJSON calls are no longer silent: they are logged and
+  become `ViewStatus.message` (a style replaced before it loaded is no error).
+  Loading the `styleUrl` style again now also holds back GeoJSON and images
+  until it has loaded (#5).
 
 ## 0.2.1
 
