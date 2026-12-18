@@ -54,13 +54,20 @@ enum MapPhase {
 /// Phase and last error message of one view.
 @immutable
 class ViewStatus {
-  const ViewStatus(this.phase, [this.message = '']);
+  const ViewStatus(this.phase, [this.message = '', this.styleGeneration = 0]);
 
   final MapPhase phase;
 
   /// Last error MapLibre reported, also a non-fatal one after [MapPhase.ready]
-  /// (e.g. a tile that failed). Empty if none.
+  /// (e.g. a tile that failed, or GeoJSON for a source the style lacks).
+  /// Empty if none.
   final String message;
+
+  /// How often the style has loaded, the first load included; 0 before that
+  /// and with a library older than 0.3.0. It counts up once the view has set
+  /// the kept style images and GeoJSON data again, so a host that adds more
+  /// after [MaplibreNativeApi.setStyleJson] waits for it to change.
+  final int styleGeneration;
 
   @override
   String toString() => message.isEmpty ? phase.name : '${phase.name}: $message';
@@ -122,9 +129,16 @@ abstract class MaplibreNativeApi {
   });
 
   /// Replaces the style. Sources may use `mbtiles://` and `file://` URLs.
+  /// true only means the call was passed on; a style that fails to load
+  /// shows in [status], and [ViewStatus.styleGeneration] counts up once it
+  /// has loaded.
   bool setStyleJson(int viewId, String json);
 
-  /// Sets the data of the style's GeoJSON source [sourceId].
+  /// Sets the data of the style's GeoJSON source [sourceId]. The view keeps
+  /// it and sets it again after every style load, so it may be sent before
+  /// the style has loaded. true only means the call was passed on; if
+  /// MapLibre rejects the data (e.g. the style has no such source), the
+  /// reason shows in [ViewStatus.message].
   bool setGeoJson(int viewId, String sourceId, String geoJson);
 
   /// Adds or replaces the style image [name] (e.g. for `icon-image`):
@@ -285,6 +299,9 @@ typedef _StyleImageDart =
     );
 typedef _GetCameraC = ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Double>);
 typedef _GetCameraDart = int Function(int, ffi.Pointer<ffi.Double>);
+typedef _StyleGenerationC =
+    ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Int64>);
+typedef _StyleGenerationDart = int Function(int, ffi.Pointer<ffi.Int64>);
 typedef _StateC =
     ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32);
 typedef _StateDart = int Function(int, ffi.Pointer<ffi.Uint8>, int);
@@ -301,6 +318,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
   _PointerDart? _pointer;
   _StatsDart? _stats;
   _StateDart? _state;
+  _StyleGenerationDart? _styleGeneration;
   _CameraPaddedDart? _cameraPadded;
   _StyleJsonDart? _styleJson;
   _GeoJsonDart? _geoJson;
@@ -349,6 +367,13 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
       }
       _stats = lib.lookupFunction<_StatsC, _StatsDart>('mlv_stats');
       _state = lib.lookupFunction<_StateC, _StateDart>('mlv_state');
+      // Since 0.3.0; without it styleGeneration stays 0.
+      if (lib.providesSymbol('mlv_style_generation')) {
+        _styleGeneration = lib
+            .lookupFunction<_StyleGenerationC, _StyleGenerationDart>(
+              'mlv_style_generation',
+            );
+      }
       _cameraPadded = lib.lookupFunction<_CameraPaddedC, _CameraPaddedDart>(
         'mlv_camera_padded',
       );
@@ -564,6 +589,7 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
     if (fn == null) return null;
     const size = 512;
     final buf = calloc<ffi.Uint8>(size);
+    final gen = calloc<ffi.Int64>();
     try {
       final state = fn(viewId, buf, size);
       if (state < 0 || state >= MapPhase.values.length) return null;
@@ -571,9 +597,13 @@ class FfiMaplibreNativeApi implements MaplibreNativeApi {
         buf.asTypedList(size).takeWhile((b) => b != 0).toList(),
         allowMalformed: true,
       );
-      return ViewStatus(MapPhase.values[state], message);
+      final generation = (_styleGeneration?.call(viewId, gen) ?? -1) == 0
+          ? gen.value
+          : 0;
+      return ViewStatus(MapPhase.values[state], message, generation);
     } finally {
       calloc.free(buf);
+      calloc.free(gen);
     }
   }
 }

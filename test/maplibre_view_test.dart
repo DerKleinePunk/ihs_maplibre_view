@@ -74,7 +74,12 @@ class FakeApi implements MaplibreNativeApi {
   ViewStats? stats(int viewId) => null;
 
   @override
-  ViewStatus? status(int viewId) => nextStatus;
+  ViewStatus? status(int viewId) {
+    statusCalls++;
+    return nextStatus;
+  }
+
+  int statusCalls = 0;
 
   @override
   MapCamera? getCamera(int viewId) => null;
@@ -500,6 +505,63 @@ void main() {
 
     await tester.pump(const Duration(seconds: 1));
     expect(errors, hasLength(1));
+  });
+
+  testWidgets('reports every style load with its generation (#5)', (
+    tester,
+  ) async {
+    mockPlatformViews(tester);
+    final api = FakeApi();
+    final loads = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 0,
+          longitude: 0,
+          api: api,
+          onStyleLoaded: loads.add,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(loads, isEmpty);
+
+    api.nextStatus = const ViewStatus(MapPhase.ready, '', 1);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(loads, [1]);
+
+    // Day and night: the style loads again while the phase stays ready.
+    await tester.pump(const Duration(seconds: 1));
+    api.nextStatus = const ViewStatus(MapPhase.ready, 'GeoJSON route: x', 2);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(loads, [1, 2]);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(loads, [1, 2]);
+  });
+
+  testWidgets('without onStyleLoaded the status poll ends at ready', (
+    tester,
+  ) async {
+    mockPlatformViews(tester);
+    final api = FakeApi()..nextStatus = const ViewStatus(MapPhase.ready);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MaplibreView(
+          styleUrl: 'file:///s.json',
+          latitude: 0,
+          longitude: 0,
+          api: api,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final polls = api.statusCalls;
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.statusCalls, polls);
   });
 
   testWidgets('falls back when the shell refuses the view', (tester) async {

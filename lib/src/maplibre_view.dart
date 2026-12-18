@@ -55,6 +55,7 @@ class MaplibreView extends StatefulWidget {
     this.api,
     this.onCreated,
     this.onError,
+    this.onStyleLoaded,
     this.onGesture,
     this.enableGestures = true,
     this.pinchPan = true,
@@ -90,6 +91,14 @@ class MaplibreView extends StatefulWidget {
   /// views, no EGL), or MapLibre could not load the style. [unavailable] is
   /// shown from then on, so a host can fall back to another map.
   final ValueChanged<String>? onError;
+
+  /// Called with [ViewStatus.styleGeneration] each time the style has loaded:
+  /// the first time, after each [MaplibreNativeApi.setStyleJson] (day and
+  /// night), and when the view takes over a kept map ([mapKey]) whose style
+  /// is already there. GeoJSON data and style images the host sent are set
+  /// again by then. With it set, the status is polled for as long as the
+  /// view lives, otherwise only until the style first loads.
+  final ValueChanged<int>? onStyleLoaded;
 
   /// Called for each gesture step: [GesturePhase.begin], then updates with
   /// the pan in view pixels and the scale factor of this step (1 = none),
@@ -160,6 +169,9 @@ class _MaplibreViewState extends State<MaplibreView> {
     widget.onError?.call(message);
   }
 
+  /// Last [ViewStatus.styleGeneration] passed to [MaplibreView.onStyleLoaded].
+  int _styleGeneration = 0;
+
   void _watchStatus(int id) {
     _statusTimer = Timer.periodic(_statusPeriod, (timer) {
       final status = _api.status(id);
@@ -168,7 +180,13 @@ class _MaplibreViewState extends State<MaplibreView> {
         case MapPhase.starting:
           break;
         case MapPhase.ready:
-          timer.cancel();
+          final onStyleLoaded = widget.onStyleLoaded;
+          if (onStyleLoaded == null) {
+            timer.cancel();
+          } else if (status.styleGeneration != _styleGeneration) {
+            _styleGeneration = status.styleGeneration;
+            onStyleLoaded(_styleGeneration);
+          }
         case MapPhase.failed:
           _fail(status.message.isEmpty ? 'map failed' : status.message);
       }
