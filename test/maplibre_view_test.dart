@@ -271,6 +271,87 @@ void main() {
     expect(phases.last, GesturePhase.end);
   });
 
+  group('pointer input: begin and end follow the fingers (#2)', () {
+    late FakeApi api;
+    late List<(GesturePhase, Offset)> steps;
+
+    Future<void> pump(WidgetTester tester) async {
+      mockPlatformViews(tester);
+      api = FakeApi(pointerInput: true);
+      steps = [];
+      // A host with a tap handler (clear a highlight): its recognizer in the
+      // arena makes the scale recognizer wait for the pan slop.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GestureDetector(
+            onTap: () {},
+            child: MaplibreView(
+              styleUrl: 'file:///s.json',
+              latitude: 50,
+              longitude: 8,
+              api: api,
+              onGesture: (phase, pan, scale) => steps.add((phase, pan)),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a short drag below the pan slop is reported', (tester) async {
+      await pump(tester);
+      final g = await tester.startGesture(
+        tester.getCenter(find.byType(MaplibreView)),
+      );
+      await g.moveBy(const Offset(3, 0));
+      await g.moveBy(const Offset(3, 0));
+      await g.up();
+      await tester.pumpAndSettle();
+
+      expect(steps.map((s) => s.$1), [
+        GesturePhase.begin,
+        GesturePhase.update,
+        GesturePhase.update,
+        GesturePhase.end,
+      ]);
+      final pan = steps.fold<double>(0, (sum, s) => sum + s.$2.dx);
+      expect(pan, 6);
+    });
+
+    testWidgets('a double tap is two gestures', (tester) async {
+      await pump(tester);
+      final at = tester.getCenter(find.byType(MaplibreView));
+      await tester.tapAt(at);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tapAt(at);
+      await tester.pumpAndSettle();
+
+      expect(steps.map((s) => s.$1), [
+        GesturePhase.begin,
+        GesturePhase.end,
+        GesturePhase.begin,
+        GesturePhase.end,
+      ]);
+    });
+
+    testWidgets('two fingers: one begin, one end', (tester) async {
+      await pump(tester);
+      final c = tester.getCenter(find.byType(MaplibreView));
+      final a = await tester.startGesture(c - const Offset(40, 0));
+      final b = await tester.startGesture(c + const Offset(40, 0), pointer: 7);
+      await a.moveBy(const Offset(-20, 0));
+      await b.moveBy(const Offset(20, 0));
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+
+      final phases = steps.map((s) => s.$1).toList();
+      expect(phases.where((p) => p == GesturePhase.begin), hasLength(1));
+      expect(phases.where((p) => p == GesturePhase.end), hasLength(1));
+      expect(phases.last, GesturePhase.end);
+    });
+  });
+
   testWidgets('creates the view and turns a drag into camera deltas', (
     tester,
   ) async {

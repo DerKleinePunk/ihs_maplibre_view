@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- With pointer input, `onGesture` follows the fingers: begin with the first
+  finger down, end with the last one up, a one-finger move as it happens
+  (also below the pan slop), a pinch with its scale. A short drag or a
+  double tap is no longer missed when the host has a tap recognizer of its
+  own (#2). Hosts read the camera with `getCamera` after the end.
+
 ## 0.2.1
 
 - `tools/fetch_maplibre.sh` takes `libmaplibre-native-c.so` from

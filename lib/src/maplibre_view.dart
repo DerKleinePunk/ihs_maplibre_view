@@ -91,10 +91,18 @@ class MaplibreView extends StatefulWidget {
   /// shown from then on, so a host can fall back to another map.
   final ValueChanged<String>? onError;
 
-  /// Called for each gesture step the map applies: [GesturePhase.begin],
-  /// then updates with the pan in view pixels and the scale factor of this
-  /// step (1 = none), then [GesturePhase.end]. Lets a host end a follow mode
-  /// on a drag or keep track of the zoom (log2 of the scale product).
+  /// Called for each gesture step: [GesturePhase.begin], then updates with
+  /// the pan in view pixels and the scale factor of this step (1 = none),
+  /// then [GesturePhase.end]. Lets a host end a follow mode on a drag.
+  ///
+  /// With pointer input ([MaplibreNativeApi.pointerInput]) MapLibre moves the
+  /// camera itself: begin comes with the first finger down and end with the
+  /// last one up, a one-finger move is reported as it happens (also below
+  /// Flutter's pan slop), a pinch with its scale. Double-tap zoom and the
+  /// glide after a fling are MapLibre's own: their values are not reported.
+  /// A host that needs the camera reads it with
+  /// [MaplibreNativeApi.getCamera] after [GesturePhase.end] (and again after
+  /// a glide), instead of adding up the reported scales.
   final void Function(GesturePhase phase, Offset pan, double scale)? onGesture;
 
   /// Pan and pinch move the map. With a library that takes raw pointers
@@ -131,6 +139,9 @@ class _MaplibreViewState extends State<MaplibreView> {
   String? _failure;
   Offset? _lastFocal;
   double _lastScale = 1;
+
+  /// Fingers down on the pointer path; begin and end follow them.
+  final Set<int> _pointersDown = <int>{};
 
   /// How often the native phase is polled until the style has loaded.
   static const _statusPeriod = Duration(milliseconds: 250);
@@ -172,6 +183,28 @@ class _MaplibreViewState extends State<MaplibreView> {
     });
   }
 
+  void _onPointer(PointerPhase phase, PointerEvent e) {
+    switch (phase) {
+      case PointerPhase.down:
+        if (_pointersDown.isEmpty) {
+          widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
+        }
+        _pointersDown.add(e.pointer);
+      case PointerPhase.move:
+        // One finger: the map moves with it from the first pixel. Two:
+        // the scale recognizer reports the pinch.
+        if (_pointersDown.length == 1 && e.delta != Offset.zero) {
+          widget.onGesture?.call(GesturePhase.update, e.delta, 1);
+        }
+      case PointerPhase.up:
+      case PointerPhase.cancel:
+        if (_pointersDown.remove(e.pointer) && _pointersDown.isEmpty) {
+          widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
+        }
+    }
+    _sendPointer(phase, e);
+  }
+
   void _sendPointer(PointerPhase phase, PointerEvent e) {
     final id = _viewId;
     if (id == null) return;
@@ -189,9 +222,8 @@ class _MaplibreViewState extends State<MaplibreView> {
     _lastFocal = d.localFocalPoint;
     _lastScale = 1;
     final id = _viewId;
-    if (id != null && !_api.pointerInput) {
-      _api.gesture(id, GesturePhase.begin);
-    }
+    if (_api.pointerInput) return; // begin came with the first finger
+    if (id != null) _api.gesture(id, GesturePhase.begin);
     widget.onGesture?.call(GesturePhase.begin, Offset.zero, 1);
   }
 
@@ -213,6 +245,13 @@ class _MaplibreViewState extends State<MaplibreView> {
         anchorY: d.localFocalPoint.dy,
       );
     }
+    if (_api.pointerInput) {
+      // The one-finger pan came from the pointers already.
+      if (_pointersDown.length > 1) {
+        widget.onGesture?.call(GesturePhase.update, delta, scale);
+      }
+      return;
+    }
     widget.onGesture?.call(GesturePhase.update, delta, scale);
   }
 
@@ -221,7 +260,8 @@ class _MaplibreViewState extends State<MaplibreView> {
     // The content follows the finger: its release speed lets the map glide
     // out, as flutter_map does.
     final v = d.velocity.pixelsPerSecond;
-    if (id != null && !_api.pointerInput) {
+    if (_api.pointerInput) return; // end comes with the last finger up
+    if (id != null) {
       _api.gesture(id, GesturePhase.end, velocityX: v.dx, velocityY: v.dy);
     }
     widget.onGesture?.call(GesturePhase.end, Offset.zero, 1);
@@ -289,10 +329,10 @@ class _MaplibreViewState extends State<MaplibreView> {
     // MapLibre recognizes the gestures from the raw pointers; the detector
     // above only reports them to [MaplibreView.onGesture].
     return Listener(
-      onPointerDown: (e) => _sendPointer(PointerPhase.down, e),
-      onPointerMove: (e) => _sendPointer(PointerPhase.move, e),
-      onPointerUp: (e) => _sendPointer(PointerPhase.up, e),
-      onPointerCancel: (e) => _sendPointer(PointerPhase.cancel, e),
+      onPointerDown: (e) => _onPointer(PointerPhase.down, e),
+      onPointerMove: (e) => _onPointer(PointerPhase.move, e),
+      onPointerUp: (e) => _onPointer(PointerPhase.up, e),
+      onPointerCancel: (e) => _onPointer(PointerPhase.cancel, e),
       child: detector,
     );
   }
